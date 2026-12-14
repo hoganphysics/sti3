@@ -438,17 +438,18 @@ RawEventGroup::Result RawEventGroup::bindVar(const ParsedVar& overwrittenVar)
 
 RawEventGroup::Result RawEventGroup::bindVars(const std::set<ParsedVar>& overwritten)
 {
-//fails if it attempts to overwrite any already bound var
-//sequence overwritten vars must be declared as an argument to makeshot, so that python parsing can account for them
-//It's not possible to bindVars after addEvent, since in general the added events can depend on the initial bound values
-    
-    // std::unique_lock groupLock(groupMutex);
-
     std::stringstream ss;
     bool success = true;
 
-    for (auto& ovar : overwritten) {
-        auto result = bindVar(ovar);
+    for (auto var : overwritten) {
+        // Shot builders bind at the root, but a restored group can already be the owner.
+        const auto path = var.getGroupName();
+        auto subgroup = path.empty() || path == getFullName() ? nullptr : group(path);
+        auto& owner = subgroup ? *subgroup : *this;
+
+        // The source group may have been a temporary used to collect overrides.
+        var.setParentGroup(&owner);
+        auto result = owner.bindVar(var);
         if (!result.success) {
             ss << result.errorMessage << "\n";
         }
