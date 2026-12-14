@@ -1,0 +1,41 @@
+#ifndef STI_DEVICE_POSTPROCESSINGCONTROL_H
+#define STI_DEVICE_POSTPROCESSINGCONTROL_H
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace STI::Device
+{
+
+struct PostProcessingState
+{
+    std::size_t capacity = 64;
+    unsigned fetchTimeoutMs = 30000;
+    unsigned fitTimeoutMs = 300000;
+    std::size_t queueDepth = 0;
+    std::size_t outstandingRoutes = 0;
+    std::size_t records = 0;
+    std::string phase = "idle";
+    std::uint64_t run = 0;
+    std::uint64_t elapsedMs = 0;
+    bool stalled = false;
+    bool cancellationRequested = false;
+    bool stopped = false;
+};
+
+// Local analysis controls. Obtain by dynamic_pointer_cast from a local
+// device's PostProcessingManager. No network control surface is implied.
+class PostProcessingControl
+{
+public:
+    virtual ~PostProcessingControl() = default;
+    virtual void configure(std::size_t capacity, unsigned fetchTimeoutMs, unsigned fitTimeoutMs) = 0;
+    virtual PostProcessingState state() const = 0;
+    // Use the run number from state() to avoid canceling a subsequent fit.
+    virtual bool cancel(std::uint64_t run) = 0;
+};
+
+}
+
+#endif

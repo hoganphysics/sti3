@@ -1,4 +1,5 @@
 #include <sti/LocalDevice.h>
+#include <sti/device/PostProcessingControl.h>
 
 #include <sti/device/DeviceMessageDispatcher.h>
 #include <sti/device/LocalAttribute.h>
@@ -35,8 +36,35 @@ using STI::Python::TaskPy;
 using STI::Utils::Task;
 
 
-void init_LocalDevice(py::module& m) 
+namespace
 {
+std::shared_ptr<STI::Device::PostProcessingControl> processing(LocalDevicePy& local)
+{
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    if (auto device = local.getDevice()) device->getPostProcessingManager(manager);
+    auto control = std::dynamic_pointer_cast<STI::Device::PostProcessingControl>(manager);
+    if (!control) throw std::runtime_error("Local post-processing unavailable");
+    return control;
+}
+}
+
+void init_LocalDevice(py::module& m)
+{
+    using State = STI::Device::PostProcessingState;
+    py::class_<State>(m, "PostProcessingState")
+        .def_readonly("capacity", &State::capacity)
+        .def_readonly("fetchTimeoutMs", &State::fetchTimeoutMs)
+        .def_readonly("fitTimeoutMs", &State::fitTimeoutMs)
+        .def_readonly("queueDepth", &State::queueDepth)
+        .def_readonly("outstandingRoutes", &State::outstandingRoutes)
+        .def_readonly("records", &State::records)
+        .def_readonly("phase", &State::phase)
+        .def_readonly("run", &State::run)
+        .def_readonly("elapsedMs", &State::elapsedMs)
+        .def_readonly("stalled", &State::stalled)
+        .def_readonly("cancellationRequested", &State::cancellationRequested)
+        .def_readonly("stopped", &State::stopped);
+
 
     py::class_<LocalDevicePy, DevicePy, LocalDevicePyTrampoline, std::shared_ptr<LocalDevicePy>>(m, "LocalDevice") 
         .def(py::init<const std::map<std::string, std::string>&>(), py::arg("config") )
@@ -110,6 +138,13 @@ void init_LocalDevice(py::module& m)
         .def("__addTask_Base", py::overload_cast<const std::shared_ptr<Task>&>(&LocalDevicePy::addTask), py::arg("task"))
         // .def("addTask", py::overload_cast<const std::shared_ptr<TaskPy>&>(&LocalDevicePy::addTask), py::arg("task"))
         .def("__addTask", py::overload_cast<const std::shared_ptr<STI::Python::TaskPy>&, const pybind11::object&>(&LocalDevicePy::addTask), py::arg("task"), py::arg("object"))
+        .def("configurePostProcessing", [](LocalDevicePy& self, std::size_t capacity, unsigned fetch, unsigned fit) {
+            processing(self)->configure(capacity, fetch, fit);
+        }, py::arg("capacity"), py::arg("fetchTimeoutMs"), py::arg("fitTimeoutMs"))
+        .def("postProcessingState", [](LocalDevicePy& self) { return processing(self)->state(); })
+        .def("cancelPostProcessing", [](LocalDevicePy& self, std::uint64_t run) {
+            return processing(self)->cancel(run);
+        }, py::arg("run"))
         .def("addPostProcessingTarget", &LocalDevicePy::addPostProcessingTarget,
                 py::arg("name"), py::arg("function"), py::arg("description") = "")
         .def("addMetadata",

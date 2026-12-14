@@ -2,17 +2,22 @@
 #define STI_DEVICE_LOCALPOSTPROCESSINGMANAGER_H
 
 #include <sti/device/PostProcessingManager.h>
+#include <sti/device/PostProcessingControl.h>
 #include <sti/device/DeviceID.h>
 #include <sti/device/DeviceCollection.h>
 #include <sti/engine/ShotID.h>
 #include <sti/utils/MetaData.h>
 #include <sti/utils/EventQueue.h>
 
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <map>
 #include <optional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 
@@ -29,8 +34,6 @@ class Logger;
 enum class PostProcessingStatus;   //defined in DeviceMessage.h
 
 
-//One work item per requestPostProcessing() call. Default-constructible as
-//required by EventQueue<Event>.
 struct PostProcessWorkItem
 {
     std::string targetName;
@@ -41,13 +44,9 @@ struct PostProcessWorkItem
 };
 
 
-//Concrete PostProcessingManager backed by a single EventQueue worker thread per
-//device (one shared worker, not per target — see docs/notes/postProcess.md,
-//decision 6). The worker thread is started lazily on the first registered
-//target. Device lookup is via the abstract DeviceCollection so the manager
-//never references stinetwork (AGENTS.md dependency boundary).
-class LocalPostProcessingManager : public PostProcessingManager,
-                                   private STI::Utils::EventQueue<PostProcessWorkItem>
+// One serial fetch/fit worker per device. Admission, dequeue and watchdog
+// transitions share registryMutex. Forwarding has its own EventQueue.
+class LocalPostProcessingManager : public PostProcessingManager, public PostProcessingControl
 {
 public:
 
@@ -87,14 +86,32 @@ public:
     std::shared_ptr<const PostProcessingCompleteMessage> outcome(
         const STI::Engine::ShotID& shotID, const std::string& requestId) const;
 
+    void configure(std::size_t capacity, unsigned fetchTimeoutMs, unsigned fitTimeoutMs) override;
+    PostProcessingState state() const override;
+    bool cancel(std::uint64_t run) override;
     void stop() override;
 
 private:
 
     void deliverRoute(PostProcessWorkItem& item, const Delivery& deliver, bool generated, bool active);
 
-    //EventQueue worker entry point.
-    void handleEvent(const PostProcessWorkItem& item) override;
+    using Clock = std::chrono::steady_clock;
+    void work();
+    void watch();
+    void beginPhase(const char* phase, unsigned timeoutMs);
+    bool finishPhase(std::unique_lock<std::mutex>& lock);
+    STI::Utils::MetaData execute(const PostProcessWorkItem& item);
+
+    std::condition_variable changed;
+    std::thread worker, watchdog;
+    std::deque<PostProcessWorkItem> pending;
+    std::shared_ptr<PostProcessWorkItem> active;
+    PostProcessingState current;
+    Clock::time_point started, deadline;
+    bool canceled = false;
+    bool reportingStall = false;
+    bool activeOutsideWindow = false;
+    std::size_t outstandingRoutes = 0;
 
     //One registered target: its callback plus the discovery info (name, description,
     //option hints). Stored in a node-stable std::map so a returned builder's pointer
@@ -125,7 +142,6 @@ private:
 
     mutable std::mutex registryMutex;
     std::map<std::string, TargetEntry> targets;
-    bool workerStarted;
     bool stopped = false;
     const std::string issuer;
     std::uint64_t nextNumber = 0;
@@ -139,6 +155,8 @@ private:
         std::shared_ptr<const PostProcessingCompleteMessage> outcome;
     };
     std::map<Invocation, Record> records;
+    std::deque<Invocation> completed;
+    void remember(const Invocation& key);
 
     virtual std::thread launchRoutingWorker(std::function<void()> run)
     {

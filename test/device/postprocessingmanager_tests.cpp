@@ -612,3 +612,371 @@ TEST_CASE("Only fresh routes retry a confirmed ID collision", "[postprocessing][
         CHECK(manager.forwardedAdmission(item.shotID, "route/0") == Admission::Duplicate);
     }
 }
+
+TEST_CASE("The default analysis queue rejects excess work while a fit is blocked", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    std::atomic<int> calls{0};
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, makeStubPersistence());
+    manager.addPostProcessingTarget("fit", [&](const auto&, const auto&) {
+        if (++calls == 1) {
+            entered.set_value();
+            gate.wait_for(10s);
+        }
+        return MetaData();
+    });
+    ShotID shot;
+    auto submit = [&](unsigned n) {
+        return manager.admit("fit", shot, makeDeviceID(), {}, {std::to_string(n), n});
+    };
+    REQUIRE(submit(0) == Admission::Accepted);
+    REQUIRE(entered.get_future().wait_for(2s) == std::future_status::ready);
+    for (unsigned n = 1; n <= 64; ++n) REQUIRE(submit(n) == Admission::Accepted);
+    auto excess = submit(65);
+    release.set_value();
+    CHECK(excess == Admission::Rejected);
+    manager.stop();
+    auto outcome = manager.outcome(shot, "65");
+    REQUIRE(outcome);
+    CHECK(outcome->errorMessage.find("queue full") != std::string::npos);
+}
+
+TEST_CASE("Fetch and fit stalls settle running and waiting analyses once", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    struct HeldFetch : StubPersistenceManager
+    {
+        std::function<void()> hold;
+        bool getShotResult(const ShotID& id, std::shared_ptr<ShotResult>& result) override
+        {
+            if (hold) hold();
+            return StubPersistenceManager::getShotResult(id, result);
+        }
+    };
+    bool fetch = false;
+    SECTION("Shot retrieval") { fetch = true; }
+    SECTION("Analysis callback") { fetch = false; }
+
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    auto hold = [&] {
+        entered.set_value();
+        gate.wait_for(10s);
+    };
+    std::atomic<int> calls{0};
+    auto pm = std::make_shared<HeldFetch>();
+    pm->shotResult = makeShotResult();
+    if (fetch) pm->hold = hold;
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, pm);
+    manager.configure(2, fetch ? 300 : 5000, fetch ? 5000 : 300);
+    manager.addPostProcessingTarget("fit", [&](const auto&, const auto&) {
+        ++calls;
+        if (!fetch) hold();
+        return MetaData();
+    });
+    ShotID shot;
+    auto submit = [&](unsigned n) {
+        return manager.admit("fit", shot, makeDeviceID(), {}, {std::to_string(n), n, "roi"});
+    };
+    REQUIRE(submit(0) == Admission::Accepted);
+    REQUIRE(entered.get_future().wait_for(2s) == std::future_status::ready);
+    CHECK(manager.state().phase == (fetch ? "fetch" : "fit"));
+    CHECK(submit(1) == Admission::Accepted);
+    CHECK(submit(2) == Admission::Accepted);
+    CHECK(submit(3) == Admission::Rejected);
+    CHECK(submit(3) == Admission::Duplicate);
+    CHECK(manager.state().queueDepth == 2);
+    CHECK(recorder->waitFor(4, 3s));
+    auto state = manager.state();
+    CHECK(state.stalled);
+    CHECK(state.elapsedMs >= 300);
+    CHECK(state.cancellationRequested);
+    CHECK(state.queueDepth == 0);
+    CHECK(submit(4) == Admission::Rejected);
+    CHECK(submit(0) == Admission::Duplicate);
+    release.set_value();
+    manager.stop();
+    CHECK_FALSE(manager.state().stalled);
+    CHECK(manager.state().phase == "idle");
+    CHECK(calls == (fetch ? 0 : 1));
+    REQUIRE(recorder->waitFor(5, 2s));
+    std::lock_guard guard(recorder->mutex);
+    REQUIRE(recorder->received.size() == 5);
+    std::set<std::string> seen;
+    for (const auto& msg : recorder->received) {
+        CHECK(seen.insert(msg->identity.requestId).second);
+        CHECK(msg->identity.key == "roi");
+        CHECK(msg->status == PostProcessingStatus::Failed);
+        auto expected = msg->identity.ordinal == 0 ? (fetch ? "fetch timeout" : "fit timeout") :
+                        msg->identity.ordinal == 3 ? "queue full" : "stalled";
+        CHECK(msg->errorMessage.find(expected) != std::string::npos);
+    }
+}
+
+TEST_CASE("Cooperative cancellation applies only to the observed run", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> entered, observed;
+    std::atomic<int> calls{0};
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, makeStubPersistence());
+    REQUIRE_THROWS_AS(manager.configure(0, 1, 1), std::invalid_argument);
+    REQUIRE_THROWS_AS(manager.configure(1, 0, 1), std::invalid_argument);
+    manager.configure(1, 5000, 5000);
+    manager.addPostProcessingTarget("fit", [&](const auto&, const auto&) {
+        if (++calls == 1) {
+            entered.set_value();
+            for (int i = 0; i < 3000; ++i) {
+                if (manager.state().cancellationRequested) {
+                    observed.set_value();
+                    break;
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        return MetaData();
+    });
+    ShotID shot;
+    REQUIRE(manager.admit("fit", shot, {}, {}, {"first"}) == Admission::Accepted);
+    REQUIRE(entered.get_future().wait_for(2s) == std::future_status::ready);
+    auto run = manager.state().run;
+    CHECK_THROWS_AS(manager.configure(2, 100, 100), std::logic_error);
+    CHECK_FALSE(manager.cancel(run + 1));
+    REQUIRE(manager.admit("fit", shot, {}, {}, {"next"}) == Admission::Accepted);
+    CHECK(manager.cancel(run));
+    CHECK(observed.get_future().wait_for(2s) == std::future_status::ready);
+    for (int i = 0; i < 200 && !manager.outcome(shot, "next"); ++i) std::this_thread::sleep_for(5ms);
+    CHECK_FALSE(manager.cancel(run));
+    REQUIRE(manager.outcome(shot, "first"));
+    REQUIRE(manager.outcome(shot, "next"));
+    CHECK(manager.outcome(shot, "first")->errorMessage == "post-processing canceled");
+    CHECK(manager.outcome(shot, "next")->status == PostProcessingStatus::Success);
+}
+
+TEST_CASE("Rejected work cannot grow manager history or displace live invocations", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, makeStubPersistence());
+    manager.configure(1, 5000, 10000);
+    manager.addPostProcessingTarget("fit", [&](const auto&, const auto&) {
+        entered.set_value();
+        gate.wait_for(10s);
+        return MetaData();
+    });
+    ShotID shot;
+    auto submit = [&](unsigned n) {
+        return manager.admit("fit", shot, makeDeviceID(), {}, {std::to_string(n), n});
+    };
+    REQUIRE(submit(0) == Admission::Accepted);
+    REQUIRE(entered.get_future().wait_for(2s) == std::future_status::ready);
+    REQUIRE(submit(1) == Admission::Accepted);
+    for (unsigned i = 2; i < 5000; ++i) REQUIRE(submit(i) == Admission::Rejected);
+    CHECK(manager.state().queueDepth == 1);
+    CHECK(manager.state().records == 4098);
+    CHECK_FALSE(manager.outcome(shot, "2"));
+    CHECK(manager.outcome(shot, "4999"));
+    CHECK(submit(4999) == Admission::Duplicate);
+    CHECK(submit(0) == Admission::Duplicate);
+    CHECK(submit(1) == Admission::Duplicate);
+    release.set_value();
+    manager.stop();
+    CHECK(manager.state().records == 4096);
+}
+
+TEST_CASE("Routing rejects overflow without waiting for an occupied route", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, nullptr);
+    manager.configure(1, 1000, 1000);
+    ShotID shot;
+    auto send = [&](const std::string& id) {
+        return manager.forward({"fit", shot, makeDeviceID(), {}, {id}}, [&](const auto& identity) {
+            if (identity.requestId == "running") {
+                entered.set_value();
+                gate.wait_for(10s);
+            }
+            return Admission::Accepted;
+        });
+    };
+    REQUIRE(send("running") == Admission::Accepted);
+    REQUIRE(entered.get_future().wait_for(2s) == std::future_status::ready);
+    CHECK(send("pending") == Admission::Accepted);
+    CHECK(send("excess") == Admission::Unreachable);
+    CHECK(send("excess") == Admission::Duplicate);
+    CHECK(manager.state().outstandingRoutes == 2);
+    release.set_value();
+    manager.stop();
+    REQUIRE(manager.outcome(shot, "excess"));
+    CHECK(manager.outcome(shot, "excess")->errorMessage.find("routing queue full") != std::string::npos);
+    CHECK(manager.state().outstandingRoutes == 0);
+}
+
+TEST_CASE("Late fit return releases an expired ID without overwriting its timeout", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> release;
+    auto gate = release.get_future();
+    std::atomic<int> calls{0};
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, makeStubPersistence());
+    manager.configure(1, 5000, 200);
+    manager.addPostProcessingTarget("fit", [&](const auto&, const auto&) {
+        if (++calls == 1) gate.wait_for(10s);
+        return MetaData();
+    });
+    ShotID shot;
+    REQUIRE(manager.admit("fit", shot, {}, {}, {"held"}) == Admission::Accepted);
+    for (int i = 0; i < 400 && !manager.outcome(shot, "held"); ++i) std::this_thread::sleep_for(5ms);
+    auto timeout = manager.outcome(shot, "held");
+    REQUIRE(timeout);
+    REQUIRE(manager.state().stalled);
+    for (int i = 0; i < 4100; ++i)
+        REQUIRE(manager.admit("fit", shot, {}, {}, {std::to_string(i)}) == Admission::Rejected);
+    CHECK(manager.admit("fit", shot, {}, {}, {"held"}) == Admission::Duplicate);
+    CHECK(manager.outcome(shot, "held") == timeout);
+    release.set_value();
+    for (int i = 0; i < 400 && manager.state().stalled; ++i) std::this_thread::sleep_for(5ms);
+    REQUIRE(manager.admit("fit", shot, {}, {}, {"fresh"}) == Admission::Accepted);
+    for (int i = 0; i < 400 && !manager.outcome(shot, "fresh"); ++i) std::this_thread::sleep_for(5ms);
+    REQUIRE(manager.outcome(shot, "fresh"));
+    CHECK(manager.outcome(shot, "fresh")->status == PostProcessingStatus::Success);
+    CHECK_FALSE(manager.outcome(shot, "held"));
+    CHECK(timeout->status == PostProcessingStatus::Failed);
+    CHECK(timeout->errorMessage == "post-processing fit timeout");
+    CHECK(calls == 2);
+}
+
+TEST_CASE("A late return cannot evict a newer terminal outcome", "[postprocessing][window]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> release;
+    auto gate = release.get_future();
+    std::atomic<int> calls{0};
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, makeStubPersistence());
+    manager.configure(1, 5000, 100);
+    manager.addPostProcessingTarget("fit", [&](const auto&, const auto&) {
+        if (++calls == 1) gate.wait_for(15s);
+        return MetaData();
+    });
+    ShotID shot;
+    auto submit = [&](const std::string& id) {
+        return manager.admit("fit", shot, makeDeviceID(), {}, {id});
+    };
+    REQUIRE(submit("held") == Admission::Accepted);
+    for (int i = 0; i < 2000 && !manager.outcome(shot, "held"); ++i)
+        std::this_thread::sleep_for(1ms);
+    REQUIRE(manager.outcome(shot, "held"));
+    REQUIRE(manager.outcome(shot, "held")->errorMessage == "post-processing fit timeout");
+    for (int i = 0; i < 4096; ++i)
+        REQUIRE(submit(std::to_string(i)) == Admission::Rejected);
+    auto first = manager.outcome(shot, "0");
+    REQUIRE(first);
+    REQUIRE(submit("0") == Admission::Duplicate);
+    REQUIRE(submit("held") == Admission::Duplicate);
+    release.set_value();
+    for (int i = 0; i < 2000 && manager.state().stalled; ++i)
+        std::this_thread::sleep_for(1ms);
+    REQUIRE_FALSE(manager.state().stalled);
+    CHECK_FALSE(manager.outcome(shot, "held"));
+    CHECK(manager.state().records == 4096);
+    // No new terminal message since 4095. All 4096 rejections still count.
+    CHECK(manager.outcome(shot, "0") == first);
+    CHECK(submit("0") == Admission::Duplicate);
+    for (int i = 0; i < 500 && !manager.outcome(shot, "0"); ++i)
+        std::this_thread::sleep_for(1ms);
+    REQUIRE(manager.outcome(shot, "0"));
+    CHECK(manager.outcome(shot, "0")->status == PostProcessingStatus::Failed);
+    CHECK(calls.load() == 1);
+}
+
+TEST_CASE("Ordinary eviction allows explicit retry at the boundary", "[postprocessing][boundary]")
+{
+    using Admission = STI::Engine::PostProcessAdmission;
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, nullptr);
+    ShotID shot;
+    auto reject = [&](int n) {
+        return manager.admit("missing", shot, {}, {}, {std::to_string(n)});
+    };
+    for (int i = 0; i < 4096; ++i) REQUIRE(reject(i) == Admission::Rejected);
+    auto retained = manager.outcome(shot, "0");
+    REQUIRE(retained);
+    REQUIRE(reject(0) == Admission::Duplicate);
+    REQUIRE(reject(4096) == Admission::Rejected);
+    REQUIRE_FALSE(manager.outcome(shot, "0"));
+    REQUIRE(reject(1) == Admission::Duplicate);
+    REQUIRE(reject(0) == Admission::Rejected);
+    CHECK(manager.state().records == 4096);
+    CHECK(retained->identity.requestId == "0");
+}
+
+TEST_CASE("Cancel retrieval then recover from an image mean callback timeout", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    struct HeldFirstFetch : StubPersistenceManager
+    {
+        std::promise<void> entered, release;
+        int fetches = 0;
+        bool getShotResult(const ShotID& id, std::shared_ptr<ShotResult>& result) override
+        {
+            if (++fetches == 1) {
+                entered.set_value();
+                release.get_future().wait_for(5s);
+            }
+            return StubPersistenceManager::getShotResult(id, result);
+        }
+    };
+    auto pm = std::make_shared<HeldFirstFetch>();
+    pm->shotResult = makeShotResult();
+    std::promise<void> releaseCallback;
+    std::atomic<int> calls{0};
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, pm);
+    manager.configure(2, 2000, 100);
+    manager.addPostProcessingTarget("imageMean", [&](const auto&, const auto&) {
+        if (++calls == 1) releaseCallback.get_future().wait_for(5s);
+        return MetaData();
+    });
+    ShotID shot;
+    auto submit = [&](const std::string& id) {
+        return manager.admit("imageMean", shot, {}, {}, {id});
+    };
+    REQUIRE(submit("fetch") == Admission::Accepted);
+    REQUIRE(pm->entered.get_future().wait_for(2s) == std::future_status::ready);
+    auto run = manager.state().run;
+    REQUIRE(manager.cancel(run));
+    REQUIRE(submit("callback") == Admission::Accepted);
+    REQUIRE(submit("queued") == Admission::Accepted);
+    pm->release.set_value();
+    REQUIRE(recorder->waitFor(3, 2s));
+    for (auto id : {"fetch", "callback", "queued"}) REQUIRE(manager.outcome(shot, id));
+    CHECK(manager.outcome(shot, "fetch")->errorMessage == "post-processing canceled");
+    CHECK(manager.outcome(shot, "callback")->errorMessage == "post-processing fit timeout");
+    CHECK(manager.outcome(shot, "queued")->errorMessage.find("stalled") != std::string::npos);
+    CHECK(submit("callback") == Admission::Duplicate);
+    CHECK(calls == 1);
+    releaseCallback.set_value();
+    for (int i = 0; i < 2000 && manager.state().stalled; ++i) std::this_thread::sleep_for(1ms);
+    REQUIRE(submit("fresh") == Admission::Accepted);
+    CHECK_FALSE(manager.cancel(run));
+    REQUIRE(recorder->waitFor(4, 2s));
+    REQUIRE(manager.outcome(shot, "fresh"));
+    CHECK(manager.outcome(shot, "fresh")->status == PostProcessingStatus::Success);
+    manager.stop();
+    CHECK(calls == 2);
+    CHECK(pm->fetches == 3);
+}

@@ -518,6 +518,12 @@ TEST_CASE("Repeated fits stay independent while subsequent shots save and signal
     REQUIRE(player->getPostProcessingManager(base));
     auto manager = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(base);
     REQUIRE(manager);
+    bool limited = false;
+    SECTION("All fits admitted") {}
+    SECTION("Two waiting slots") {
+        limited = true;
+        manager->configure(2, 5000, 15000);
+    }
 
     PostProcessTarget target(STI::Engine::RawEventTargetDevice(player->getID()), "fit");
     std::vector<ShotID> ids;
@@ -542,15 +548,26 @@ TEST_CASE("Repeated fits stay independent while subsequent shots save and signal
         CHECK(*plays == i + 1);
     }
     CHECK(player->playCount == 3);
+    if (limited) {
+        CHECK(manager->state().queueDepth == 2);
+        CHECK(manager->outcome(ids.back(), "post/1"));
+    }
     release->set_value();
-    for (int j = 0; j < 200 && !manager->outcome(ids.back(), "post/1"); ++j) std::this_thread::sleep_for(5ms);
-    CHECK(*calls == 6);
+    auto lastShot = limited ? ids[1] : ids.back();
+    auto lastRequest = limited ? "post/0" : "post/1";
+    for (int j = 0; j < 200 && !manager->outcome(lastShot, lastRequest); ++j) std::this_thread::sleep_for(5ms);
+    CHECK(*calls == (limited ? 3 : 6));
     for (const auto& id : ids) {
         for (unsigned i = 0; i < 2; ++i) {
             auto outcome = manager->outcome(id, "post/" + std::to_string(i));
             REQUIRE(outcome);
             CHECK(outcome->identity.ordinal == i);
             CHECK(outcome->identity.key == "roi");
+            if (limited && (id == ids[2] || (id == ids[1] && i == 1))) {
+                CHECK(outcome->status == STI::Device::PostProcessingStatus::Failed);
+                CHECK(outcome->errorMessage.find("queue full") != std::string::npos);
+                continue;
+            }
             CHECK(outcome->status == STI::Device::PostProcessingStatus::Success);
             CHECK_FALSE(outcome->results.contains("key"));
             CHECK(outcome->results.getMetaData("scale").getDouble() == 0.5);

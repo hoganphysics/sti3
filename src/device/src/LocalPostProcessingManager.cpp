@@ -11,6 +11,7 @@
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <exception>
+#include <stdexcept>
 
 using STI::Device::LocalPostProcessingManager;
 using STI::Device::PostProcessWorkItem;
@@ -35,7 +36,7 @@ using STI::Utils::MetaData;
 namespace
 {
 // EventQueue::stop moves the thread handle before joining. Identify the
-// caller independently of that handle throughout both worker loops.
+// caller independently of that handle throughout all worker loops.
 thread_local const LocalPostProcessingManager* workerManager = nullptr;
 
 auto managerWorker(const LocalPostProcessingManager* manager, auto run)
@@ -54,14 +55,13 @@ LocalPostProcessingManager::LocalPostProcessingManager(const DeviceID& deviceID,
                                                        const std::shared_ptr<PersistenceManager>& persistenceManager,
                                                        Logger* logger)
 : deviceID(deviceID), dispatcher(dispatcher), deviceCollection(deviceCollection),
-  persistenceManager(persistenceManager), logger(logger), workerStarted(false),
+  persistenceManager(persistenceManager), logger(logger),
   issuer(boost::uuids::to_string(boost::uuids::random_generator{}()))
 {
 }
 
 LocalPostProcessingManager::~LocalPostProcessingManager()
 {
-    //EventQueue::~EventQueue() also calls stop(); make shutdown explicit/idempotent.
     stop();
 }
 
@@ -81,9 +81,10 @@ PostProcessingTargetBuilder LocalPostProcessingManager::addPostProcessingTarget(
         entry.info.description = description;
         entry.info.options.clear();   //re-registering a name resets its option hints
         info = &entry.info;
-        if (!workerStarted && !stopped) {
-            startWith([this](auto run) { return std::thread(managerWorker(this, run)); });
-            workerStarted = true;
+        if (!stopped && !worker.joinable()) {
+            // If the second launch fails, keep the idle watchdog for a retry.
+            if (!watchdog.joinable()) watchdog = std::thread(managerWorker(this, [this] { watch(); }));
+            worker = std::thread(managerWorker(this, [this] { work(); }));
         }
     }
 
@@ -130,8 +131,14 @@ PostProcessAdmission LocalPostProcessingManager::admit(const std::string& name,
         if (!reserve(item, "direct/")) return Admission::Duplicate;
         if (stopped) error = "post-processing stopped";
         else if (!targets.contains(name)) error = "unregistered post-processing target: " + name;
-        else if (!addEvent(item)) error = "post-processing queue closed";
-        else return PostProcessAdmission::Accepted;
+        else if (!worker.joinable()) error = "post-processing worker unavailable";
+        else if (current.stalled) error = "post-processing worker stalled";
+        else if (pending.size() >= current.capacity) error = "post-processing queue full";
+        else {
+            pending.push_back(std::move(item));
+            changed.notify_all();
+            return Admission::Accepted;
+        }
     }
     dispatchComplete(item, PostProcessingStatus::Failed, {}, error);
     return PostProcessAdmission::Rejected;
@@ -166,7 +173,9 @@ void LocalPostProcessingManager::deliverRoute(PostProcessWorkItem& item, const D
         }
         {
             std::lock_guard guard(registryMutex);
-            records.at({item.shotID, item.identity.requestId}).forwarded = result;
+            Invocation key{item.shotID, item.identity.requestId};
+            records.at(key).forwarded = result;
+            if (result != Admission::Unreachable) remember(key);
             if (generated && result == Admission::Duplicate) {
                 item.identity.requestId.clear();
                 reserve(item, "route/");
@@ -196,10 +205,21 @@ PostProcessAdmission LocalPostProcessingManager::forward(PostProcessWorkItem ite
         route = [this, item, generated, deliver = std::move(deliver)](bool active) mutable {
             deliverRoute(item, deliver, generated, active);
         };
-        if (!stopped && !missingRoute) {
+        if (!stopped && !missingRoute && outstandingRoutes >= current.capacity + 1) {
+            records.at({item.shotID, item.identity.requestId}).forwarded = Admission::Unreachable;
+            queueError = "post-processing routing queue full";
+        }
+        else if (!stopped && !missingRoute) {
             try {
                 routes.startWith([this](auto run) { return launchRoutingWorker(managerWorker(this, run)); });
-                if (routes.addEvent(route)) return Admission::Accepted;
+                if (routes.addEvent([this, route](bool active) {
+                    route(active);
+                    std::lock_guard guard(registryMutex);
+                    --outstandingRoutes;
+                })) {
+                    ++outstandingRoutes;
+                    return Admission::Accepted;
+                }
             }
             catch (const std::exception& e) {
                 records.at({item.shotID, item.identity.requestId}).forwarded = Admission::Unreachable;
@@ -233,25 +253,26 @@ void LocalPostProcessingManager::stop()
 {
     std::call_once(closeOnce, [this] {
         std::deque<Route> forwarding;
-        std::deque<PostProcessWorkItem> pending;
+        std::deque<PostProcessWorkItem> abandoned;
         {
             std::lock_guard lock(registryMutex);
             stopped = true;
-            pending = closeAndTakePending();
+            abandoned.swap(pending);
+            changed.notify_all();
             forwarding = routes.closeAndTakePending();
         }
         for (auto& route : forwarding) route(false);
-        for (const auto& item : pending) {
+        for (const auto& item : abandoned) {
             dispatchComplete(item, PostProcessingStatus::Failed, {}, "post-processing stopped before execution");
         }
     });
 
-    // A worker must never join either queue or wait for a caller joining it.
-    // An external stop (including destruction) waits for both workers.
+    // Only an external stop joins. A worker cannot wait on its own joiner.
     if (workerManager == this) return;
     std::call_once(joinOnce, [this] {
         routes.stop();
-        STI::Utils::EventQueue<PostProcessWorkItem>::stop();
+        if (worker.joinable()) worker.join();
+        if (watchdog.joinable()) watchdog.join();
     });
 }
 
@@ -276,41 +297,176 @@ bool LocalPostProcessingManager::resolveOwnerPersistenceManager(const DeviceID& 
     return ownerPM != 0;
 }
 
-void LocalPostProcessingManager::handleEvent(const PostProcessWorkItem& item) try
+void LocalPostProcessingManager::remember(const Invocation& key)
+{
+    // Count a timeout at settlement. If it ages out while still running,
+    // defer only the record removal until the worker returns.
+    completed.push_back(key);
+    if (completed.size() > 4096) {
+        const auto& oldest = completed.front();
+        if (active && current.stalled && active->shotID == oldest.first &&
+            active->identity.requestId == oldest.second) {
+            activeOutsideWindow = true;
+        }
+        else {
+            records.erase(oldest);
+        }
+        completed.pop_front();
+    }
+}
+
+void LocalPostProcessingManager::configure(std::size_t capacity, unsigned fetchMs, unsigned fitMs)
+{
+    if (!capacity || capacity > 4096 || !fetchMs || !fitMs)
+        throw std::invalid_argument("Expected queue capacity 1..4096 and positive timeouts in milliseconds");
+    std::lock_guard guard(registryMutex);
+    if (active || !pending.empty() || outstandingRoutes || stopped)
+        throw std::logic_error("Configure post-processing while idle");
+    current.capacity = capacity;
+    current.fetchTimeoutMs = fetchMs;
+    current.fitTimeoutMs = fitMs;
+}
+
+STI::Device::PostProcessingState LocalPostProcessingManager::state() const
+{
+    std::lock_guard guard(registryMutex);
+    auto snapshot = current;
+    snapshot.queueDepth = pending.size();
+    snapshot.outstandingRoutes = outstandingRoutes;
+    snapshot.records = records.size();
+    snapshot.stopped = stopped;
+    if (active) {
+        snapshot.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+        snapshot.cancellationRequested = canceled || stopped || current.stalled;
+    }
+    return snapshot;
+}
+
+bool LocalPostProcessingManager::cancel(std::uint64_t run)
+{
+    std::lock_guard guard(registryMutex);
+    if (!active || current.run != run || current.stalled || stopped || canceled) return false;
+    canceled = true;
+    return true;
+}
+
+void LocalPostProcessingManager::beginPhase(const char* phase, unsigned timeoutMs)
+{
+    current.phase = phase;
+    started = Clock::now();
+    deadline = started + std::chrono::milliseconds(timeoutMs);
+    changed.notify_all();
+}
+
+void LocalPostProcessingManager::watch()
+{
+    std::unique_lock lock(registryMutex);
+    for (;;) {
+        changed.wait(lock, [&] { return active ? !current.stalled : stopped; });
+        if (!active) return;
+        auto limit = deadline;
+        if (changed.wait_until(lock, limit, [&] { return !active || deadline != limit; })) continue;
+
+        current.stalled = reportingStall = true;
+        std::deque<PostProcessWorkItem> abandoned;
+        abandoned.swap(pending);
+        auto stalledItem = active;
+        auto error = "post-processing " + current.phase + " timeout";
+        lock.unlock();
+        dispatchComplete(*stalledItem, PostProcessingStatus::Failed, {}, error);
+        for (const auto& item : abandoned)
+            dispatchComplete(item, PostProcessingStatus::Failed, {}, "post-processing worker stalled before execution");
+        lock.lock();
+        reportingStall = false;
+        changed.notify_all();
+    }
+}
+
+bool LocalPostProcessingManager::finishPhase(std::unique_lock<std::mutex>& lock)
+{
+    // Crossing a deadline before the watchdog gets scheduled is still a
+    // timeout. Let it publish exactly once before retiring the active ID.
+    if (Clock::now() >= deadline)
+        changed.wait(lock, [&] { return current.stalled && !reportingStall; });
+    return !current.stalled && !canceled;
+}
+
+void LocalPostProcessingManager::work()
+{
+    for (;;) {
+        std::unique_lock lock(registryMutex);
+        changed.wait(lock, [&] { return stopped || !pending.empty(); });
+        if (stopped) return;
+        auto item = std::make_shared<PostProcessWorkItem>(std::move(pending.front()));
+        pending.pop_front();
+        active = item;
+        ++current.run;
+        beginPhase("fetch", current.fetchTimeoutMs);
+        lock.unlock();
+
+        MetaData results;
+        std::string error;
+        bool success = false;
+        try {
+            results = execute(*item);
+            success = true;
+        }
+        catch (const std::exception& e) {
+            error = e.what();
+        }
+        catch (...) {
+            error = "Unknown exception in post-processing";
+        }
+
+        lock.lock();
+        if (!finishPhase(lock)) {
+            success = false;
+            error = "post-processing canceled";
+        }
+        bool timedOut = current.stalled;
+        active.reset();
+        if (activeOutsideWindow) {
+            records.erase({item->shotID, item->identity.requestId});
+            activeOutsideWindow = false;
+        }
+        current.phase = "idle";
+        current.stalled = canceled = false;
+        changed.notify_all();
+        lock.unlock();
+
+        if (!timedOut)
+            dispatchComplete(*item, success ? PostProcessingStatus::Success : PostProcessingStatus::Failed,
+                             results, error);
+    }
+}
+
+MetaData LocalPostProcessingManager::execute(const PostProcessWorkItem& item)
 {
     auto function = getTarget(item.targetName);
-    if (!function) {
-        dispatchComplete(item, PostProcessingStatus::Failed, {}, "post-processing target removed");
-        return;
-    }
+    if (!function) throw std::runtime_error("post-processing target removed");
 
-    //Resolve the owner's PersistenceManager and pull the ShotResult on this worker
-    //thread (off the play path), then hand the result to the user callback. The two
-    //failure modes get distinct messages so the user can tell whether to fix their
-    //addPartner configuration or look at why the shot data is missing.
     std::shared_ptr<PersistenceManager> ownerPM;
-    if (!resolveOwnerPersistenceManager(item.shotOwnerID, ownerPM)) {
-        dispatchComplete(item, PostProcessingStatus::Failed, MetaData(),
-            "post-processing owner device '" + item.shotOwnerID.getID() +
+    if (!resolveOwnerPersistenceManager(item.shotOwnerID, ownerPM))
+        throw std::runtime_error("post-processing owner device '" + item.shotOwnerID.getID() +
             "' is not reachable; declare it as a partner (addPartner) on the post-processing device");
-        return;
-    }
 
+    {
+        std::unique_lock lock(registryMutex);
+        if (!finishPhase(lock)) return {};
+        if (stopped) throw std::runtime_error("post-processing stopped before fetch");
+    }
     std::shared_ptr<ShotResult> shotResult;
-    if (!ownerPM->getShotResult(item.shotID, shotResult) || shotResult == 0) {
-        dispatchComplete(item, PostProcessingStatus::Failed, MetaData(),
-            "shot result '" + item.shotID.print() + "' not found on owner device '" + item.shotOwnerID.getID() + "'");
-        return;
-    }
+    if (!ownerPM->getShotResult(item.shotID, shotResult) || !shotResult)
+        throw std::runtime_error("shot result '" + item.shotID.print() + "' not found on owner device '" +
+                                 item.shotOwnerID.getID() + "'");
 
-    auto results = (*function)(shotResult, item.options);
-    dispatchComplete(item, PostProcessingStatus::Success, results, {});
-}
-catch (const std::exception& e) {
-    dispatchComplete(item, PostProcessingStatus::Failed, {}, e.what());
-}
-catch (...) {
-    dispatchComplete(item, PostProcessingStatus::Failed, {}, "Unknown exception in post-processing");
+    {
+        std::unique_lock lock(registryMutex);
+        if (!finishPhase(lock)) return {};
+        if (stopped) throw std::runtime_error("post-processing stopped before fit");
+        beginPhase("fit", current.fitTimeoutMs);
+    }
+    return (*function)(shotResult, item.options);
 }
 
 void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& item,
@@ -337,6 +493,7 @@ void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& ite
         auto& recorded = records.at({item.shotID, item.identity.requestId}).outcome;
         if (recorded) return;
         recorded = mess;
+        remember({item.shotID, item.identity.requestId});
     }
     if (dispatcher) {
         try {

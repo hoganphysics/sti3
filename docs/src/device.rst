@@ -1105,9 +1105,17 @@ a duplicate for an unnumbered request. After eight collisions the owner
 records a failed completion under a fresh ID. A lost reply never triggers
 another attempt.
 
-Supply the same explicit ID when retrying a delivery. Reusing a label,
-target or options never merges calls. A repeated delivery of the same ID
-on the same shot runs at most once and produces no additional completion.
+Use a fresh request ID for a new analysis of the same shot. To retry a
+delivery, supply the original explicit ID. Reusing a label,
+target or options never merges calls. While the pair is retained, a repeated
+delivery of the same ID on the same shot produces no additional completion.
+The manager protects pending and running IDs, including stalled calls, and
+keeps the latest 4,096 terminal records (including forwarding replies and
+rejections). A timeout counts when reported. If it leaves the window while
+the call is still running, its record stays protected until the call returns.
+A late return never changes completion order. Once protection ends and the
+record is evicted, an explicit retry can execute again. The manager does
+not retry automatically.
 
 The owner queues forwarding separately from acquisition and analysis. Admission
 replies follow input order. ``Accepted`` at the owner for a forwarded request
@@ -1122,16 +1130,14 @@ The responsible manager records the outcome before attempting a
 ``PostProcessingComplete`` broadcast. It includes the shot, target name,
 identity (including the optional ``key``), typed ``options``, status, and
 results or an error. Fetch and callback errors fail only that invocation.
-Shutdown closes admission and fails queued work. A fit can call ``stop()``
-and return its result normally. Keep the manager alive until the fit returns.
+Shutdown closes admission and fails queued work. A callback can call ``stop()``
+and return its result normally. Keep the manager alive until the callback returns.
 An external ``stop()`` or destruction from outside the workers joins both
-workers, so active fits and RPCs must return for shutdown to finish.
-Records live in memory for the manager lifetime. Queue and record sizes
-are currently unbounded.
+workers and the watchdog, so active callbacks and RPCs must return for shutdown to finish.
 
 Use matching builds on all peers. The request and completion wire formats
 changed and the admission operations use V2. A transport error after remote
-acceptance can leave the caller uncertain whether the remote fit ran. There
+acceptance can leave the caller uncertain whether the remote callback ran. There
 is no retry, durable recovery or cross-device exactly-once guarantee.
 
 Targets are reached through the abstract ``Device`` interface, so a device's
@@ -1165,9 +1171,8 @@ client-side timing-file API.  A complete runnable device is in
 
 Implementation notes for device authors:
 
-* Each device runs a single post-processing worker thread, started lazily on the
-  first registered target.  Devices that never register a target carry no extra
-  thread.
+* Each device starts one analysis worker and one watchdog lazily on first
+  target registration. The separate routing worker starts on first use.
 * Post-processing requests never enter the hard-timed event table, so a
   post-processing device is never pulled into a shot's parse/play gating.  A
   request whose target cannot be resolved produces a non-fatal parse warning, not
@@ -1180,6 +1185,68 @@ Implementation notes for device authors:
   so the heavy analysis still runs asynchronously off the play path.
 * Target registration is expected during device construction, before the device
   is served.  Register all targets up front.
+
+Local analysis limits and recovery
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Each analysis device runs one FIFO worker. By default it accepts 64 waiting
+invocations in addition to the active one. A full queue immediately fails
+only the excess invocation with ``post-processing queue full``. The independent
+routing worker accepts up to capacity plus one outstanding deliveries,
+including any in flight. Routing overflow fails at the owner. Neither queue
+waits for space. These limits count requests, not bytes. Size options and
+results accordingly. Message listeners and their queues are separate.
+
+Configure the local device while idle. Capacity must be 1 through 4096.
+Both timeouts must be positive and are measured in milliseconds.
+
+* ``fetchTimeoutMs`` defaults to 30 seconds for owner lookup and shot retrieval.
+* ``fitTimeoutMs`` defaults to 5 minutes for **any per-shot callback**.
+  The phase name is ``fit`` even when the callback computes an image mean.
+  For Python callbacks, time spent waiting for the GIL counts toward this deadline.
+
+Each phase starts its own monotonic clock when the worker enters it.
+Time spent waiting in the FIFO is excluded. This example requests cancellation
+after 45 seconds if the callback is still running when you check its state.
+
+.. code-block:: python
+
+   device.configurePostProcessing(capacity=8, fetchTimeoutMs=5000, fitTimeoutMs=60000)
+   state = device.postProcessingState()
+   print(state.phase, state.elapsedMs, state.queueDepth, state.stalled)
+   if state.phase == "fit" and state.elapsedMs > 45000:
+       device.cancelPostProcessing(state.run)
+
+The runnable example in ``examples/python/postProcess/limits.py`` registers
+``imageMean`` and calls the callback directly with simulated pixels. For
+``[1, 2, 3]`` it returns ``{"mean": 2.0}``. The callback checks for cancellation
+between pixels so it can stop before processing the rest of an image.
+
+In C++, include ``<sti/device/PostProcessingControl.h>`` and use
+``std::dynamic_pointer_cast<STI::Device::PostProcessingControl>(manager)``
+on a local manager. Its methods are ``configure``, ``state`` and ``cancel``.
+These controls are local only. The snapshot also reports the configured
+limits, outstandingRoutes, records and stopped state.
+
+The run number identifies one fetch and callback. A stale or idle cancellation
+returns false. A successful request sets ``cancellationRequested``. Check it
+between steps and return or raise promptly. Canceling during retrieval
+skips the callback. Canceling during the callback discards its result.
+Cancellation cannot interrupt a blocking call. Shutdown also signals cooperation, while a
+running callback may still return normally within its deadline.
+
+On timeout the watchdog marks the worker stalled, requests cancellation
+and fails both the active invocation and all waiting invocations. New
+analyses fail immediately until the worker returns. A late fetch cannot
+start a callback and a late result cannot replace a timeout. Once the call
+returns, the worker can take fresh work unless stopped. No automatic retry
+occurs. The watchdog never kills or detaches a thread. A stuck call can
+block joins indefinitely, and a native callback holding the GIL can block
+all Python code in that interpreter. For such workloads run analysis in
+a separate supervised device process. Stop routing to the affected device,
+capture diagnostics, request graceful shutdown and use the supervisor to
+restart the device process if it cannot exit. Verify idle state and partner
+access before restoring traffic. In-memory history is lost on restart.
 
 Logging
 *******
