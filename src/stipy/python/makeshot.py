@@ -10,6 +10,7 @@ import uuid
 import warnings
 
 from stipy.stipy import makeshot as _global_makeshot
+from stipy.stipybase.python.sequence import getAllOverwrittenVars
 from stipy.stipybase.stipybase import RawEventGroup
 from stipy.stipybase.stipybase import ShotType
 
@@ -327,11 +328,12 @@ def _overwritten_vars(vars):
             g.bindvar(key, value)
     elif isinstance(vars, set):
         for var in vars:
-            g.bindvar(var.name, var.value())
+            group = var.getGroupName()
+            g.bindvar(f"{group}/{var.name}" if group else var.name, var.value())
     else:
         raise ValueError("Vars must be a dictionary or a set of ParsedVar objects.")
 
-    return g.overwrittenVars()
+    return getAllOverwrittenVars(g)
 
 
 def _makeshot_callable(raw_makeshot, owner, shotmaker, vars, shot_type):

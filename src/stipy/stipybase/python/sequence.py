@@ -95,11 +95,10 @@ class STIPySequence(Sequence):
 
         for entry in varsTable:
             if (type(entry) is dict):
-                vars={}
-                for key in entry.keys():
-                    self.basegroup.bindvar(key, entry[key])
-                    # v = ParsedVar(key, entry[key])
-                    # vars.add(v)
+                # Each row starts from the timing defaults, including omitted keys.
+                self.basegroup = RawEventGroup()
+                for key, value in entry.items():
+                    self.basegroup.bindvar(key, value)
                 self.append(self.overwrittenVars())
             elif (type(entry) is set):
                 self.append(entry)
