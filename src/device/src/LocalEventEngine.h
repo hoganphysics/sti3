@@ -150,11 +150,6 @@ public:
 	//Non-owning; the scheduler outlives the engine it created.
 	void setScheduler(LocalEventEngineScheduler* sched) { scheduler = sched; }
 
-	//Move the resolved post-processing requests off this engine. Populated during
-	//parse (job owner only); consumed once when the shot's play completes. Clears
-	//the engine-side list so a later parse/reset starts empty.
-	std::vector<STI::Engine::PostProcessRequest> takeResolvedPostProcessRequests();
-
 private:
 
 	void parseDevice(const STI::Device::DeviceID& id, STI::Engine::EventEngineJob& job);

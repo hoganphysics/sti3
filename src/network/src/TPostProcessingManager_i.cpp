@@ -38,18 +38,18 @@ TPostProcessingManager_i::~TPostProcessingManager_i()
 {
 }
 
-::CORBA::Boolean TPostProcessingManager_i::requestPostProcessing(const char* name, const TShotID& shotID,
-                                                                const TDeviceID& shotOwnerID, const TMixedValue& options)
+STI::TNetwork::TPostProcessAdmission TPostProcessingManager_i::admitV2(const char* name, const TShotID& shotID,
+                                                                const TDeviceID& shotOwnerID, const TMixedValue& options, const TPostProcessIdentity& identity)
 {
     if (postProcessingManager == 0) {
-        return false;
+        return PostUnreachable;
     }
 
-    return postProcessingManager->requestPostProcessing(
+    return STI::Network::toWire(postProcessingManager->admit(
         std::string(name),
         convert<TShotID, ShotID>(shotID),
         convert<TDeviceID, DeviceID>(shotOwnerID),
-        MetaData(convert<TMixedValue, MixedValue>(options)));
+        MetaData(convert<TMixedValue, MixedValue>(options)), STI::Network::fromWire(identity)));
 }
 
 void TPostProcessingManager_i::getTargets(TPostProcessingTargetInfoSeq_out targets)

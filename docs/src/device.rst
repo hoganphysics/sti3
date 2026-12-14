@@ -1089,12 +1089,50 @@ the server hierarchy.  If the owner is unreachable (typically a missing
 device broadcasts a ``Failed`` completion message whose error text distinguishes
 the two cases.
 
-When the analysis finishes, the device broadcasts a ``PostProcessingComplete``
-device message containing the ``ShotID``, target name, a success/failure status,
-the results, and an error message on failure.  Other devices and clients
-subscribe to ``PostProcessingCompleteMessage`` the same way they subscribe to
-channel updates (see `Message listeners`_ above), so a frontend or a downstream
-device can import results as they become available.
+Each invocation is identified by the pair ``(shotID, identity.requestId)`` on
+``PostProcessingCompleteMessage``. The zero-based ``identity.ordinal`` follows
+the existing group traversal (the group's own declarations, then each subgroup
+recursively). The request ID is ``post/<ordinal>`` within the actual shot.
+Skipped declarations leave gaps. Replaying the same parse runs the declarations
+again under the new ShotID. Direct manager calls without a declaration receive
+a ``direct/`` ID, skipping IDs already used for that shot. For unnumbered
+requests forwarded through the scheduler, the owner assigns a distinct
+``route/`` ID before delivery. Each unnumbered call requests new work.
+Treat both generated IDs as opaque. They include a UUID for the issuing
+manager and a counter, so independent managers can issue IDs for the same
+shot. The routing worker tries a new ID only when the destination confirms
+a duplicate for an unnumbered request. After eight collisions the owner
+records a failed completion under a fresh ID. A lost reply never triggers
+another attempt.
+
+Supply the same explicit ID when retrying a delivery. Reusing a label,
+target or options never merges calls. A repeated delivery of the same ID
+on the same shot runs at most once and produces no additional completion.
+
+The owner queues forwarding separately from acquisition and analysis. Admission
+replies follow input order. ``Accepted`` at the owner for a forwarded request
+means queued for routing. Each intermediate hop returns the destination's
+admission to the owner's routing worker. The destination records a rejection
+for an unknown target name or stopped queue. If the route is lost or the
+routing worker fails to start, the owner records a failure. The next routed
+invocation can start a new worker. Missing devices at parse time still produce a warning
+and are skipped. None of these outcomes changes the shot's ``PlayComplete``.
+
+The responsible manager records the outcome before attempting a
+``PostProcessingComplete`` broadcast. It includes the shot, target name,
+identity (including the optional ``key``), typed ``options``, status, and
+results or an error. Fetch and callback errors fail only that invocation.
+Shutdown closes admission and fails queued work. A fit can call ``stop()``
+and return its result normally. Keep the manager alive until the fit returns.
+An external ``stop()`` or destruction from outside the workers joins both
+workers, so active fits and RPCs must return for shutdown to finish.
+Records live in memory for the manager lifetime. Queue and record sizes
+are currently unbounded.
+
+Use matching builds on all peers. The request and completion wire formats
+changed and the admission operations use V2. A transport error after remote
+acceptance can leave the caller uncertain whether the remote fit ran. There
+is no retry, durable recovery or cross-device exactly-once guarantee.
 
 Targets are reached through the abstract ``Device`` interface, so a device's
 ``PostProcessingManager`` is available to local and remote callers alike:

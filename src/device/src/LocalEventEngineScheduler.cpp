@@ -39,6 +39,7 @@
 #include "LocalEventEngineFactory.h"
 #include "LocalEventEngineJob.h"
 #include "LocalPersistenceManager.h"
+#include "LocalPostProcessingManager.h"
 #include "LocalShot.h"
 
 
@@ -668,83 +669,68 @@ PlayJobStatus LocalEventEngineScheduler::play(const ParseID& parseID, const Engi
     return playJobStatus;
 }
 
-void LocalEventEngineScheduler::distributePostProcessing(const std::vector<PostProcessRequest>& requests,
+std::vector<STI::Engine::PostProcessAdmission> LocalEventEngineScheduler::distributePostProcessing(const std::vector<PostProcessRequest>& requests,
                                                          const std::shared_ptr<EventEngineDependencyTree>& tree,
                                                          const ShotID& shotID, const STI::Device::DeviceID& jobOwnerID)
 {
-    //Tree-routed dispatch: for each request, deliver locally, deliver to a
-    //directly-owned target, or forward the per-branch sublist to the owned branch
-    //that leads to the target. Each hop repeats the same routing with the same tree,
-    //to arbitrary depth (mirrors how parse distributes events). Every delivered
-    //requestPostProcessing only enqueues and returns, so this is thin per hop.
-    if (tree == 0 || localDevice == 0) {
-        return;
-    }
+    using Admission = PostProcessAdmission;
+    std::vector<Admission> results(requests.size(), Admission::Unreachable);
+    if (!localDevice) return results;
 
     std::shared_ptr<STI::Device::DeviceCollection> collection;
     localDevice->getCollection(collection);
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    localDevice->getPostProcessingManager(manager);
 
-    std::shared_ptr<STI::Device::PostProcessingManager> localManager;
-    localDevice->getPostProcessingManager(localManager);
-
-    //Requests bound for deeper devices, grouped by the directly-owned branch to forward to.
-    std::map<DeviceID, std::vector<PostProcessRequest>> branchSublists;
-
-    for (auto& request : requests) {
-        const DeviceID targetID = request.target().device().deviceID();
-        const std::string targetName = request.target().name();
-
-        if (targetID == localDeviceID) {
-            //Target is this device: deliver to the local PostProcessingManager.
-            if (localManager != 0) {
-                localManager->requestPostProcessing(targetName, shotID, jobOwnerID, request.options());
+    auto origin = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(manager);
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        auto request = requests[i];
+        const auto target = request.target().device().deviceID();
+        if (target == localDeviceID) {
+            if (manager) {
+                results[i] = manager->admit(request.target().name(), shotID, jobOwnerID,
+                                            request.options(), request.identity);
             }
             continue;
         }
 
+        // Capture the routing inputs by value. No scheduler, play job or engine
+        // pointer may escape into the owner's asynchronous handoff.
         DeviceID branch;
-        if (!tree->getBranchToTarget(localDeviceID, targetID, branch)) {
-            //Unroutable: the tree should always contain a route (resolve used the same
-            //lookup). Best-effort log; never throws or blocks (decision: log-only).
-            localDevice->log() << "PostProcessing: no route from '" << localDeviceID.getID()
-                               << "' to target '" << targetID.getID() << "' for shot " << shotID.print() << "\n";
-            continue;
+        STI::Device::LocalPostProcessingManager::Delivery deliver;
+        if (tree && tree->getBranchToTarget(localDeviceID, target, branch)) {
+            deliver = [collection, branch, target, request, tree, shotID, jobOwnerID]
+                      (const PostProcessIdentity& identity) mutable {
+                request.identity = identity;
+                std::shared_ptr<STI::Device::Device> device;
+                if (!collection || !collection->get(branch, device) || !device) return Admission::Unreachable;
+                if (branch == target) {
+                    std::shared_ptr<STI::Device::PostProcessingManager> destination;
+                    if (!device->getPostProcessingManager(destination) || !destination) return Admission::Unreachable;
+                    return destination->admit(request.target().name(), shotID, jobOwnerID,
+                                              request.options(), request.identity);
+                }
+                std::shared_ptr<EventEngineScheduler> scheduler;
+                if (!device->getEngineScheduler(scheduler) || !scheduler) return Admission::Unreachable;
+                auto reply = scheduler->distributePostProcessing({request}, tree, shotID, jobOwnerID);
+                return reply.size() == 1 ? reply.front() : Admission::Unreachable;
+            };
         }
 
-        if (branch == targetID) {
-            //Directly owned: deliver straight to the target's PostProcessingManager
-            //(a RemotePostProcessingManager CORBA call when the target is remote).
-            std::shared_ptr<STI::Device::Device> device;
-            std::shared_ptr<STI::Device::PostProcessingManager> ppm;
-            if (collection != 0 && collection->get(targetID, device) && device != 0
-                && device->getPostProcessingManager(ppm) && ppm != 0) {
-                ppm->requestPostProcessing(targetName, shotID, jobOwnerID, request.options());
+        if (jobOwnerID == localDeviceID && origin) {
+            results[i] = origin->forward({request.target().name(), shotID, jobOwnerID,
+                                          request.options(), request.identity}, std::move(deliver));
+        }
+        else if (deliver) {
+            try {
+                results[i] = deliver(request.identity);
             }
-            else {
-                localDevice->log() << "PostProcessing: directly-owned target '" << targetID.getID()
-                                   << "' is unreachable for shot " << shotID.print() << "\n";
+            catch (...) {
+                // Propagate the failed hop to the owner for settlement.
             }
         }
-        else {
-            //Deeper in the tree: forward to the owned branch that leads to the target.
-            branchSublists[branch].push_back(request);
-        }
     }
-
-    //Forward each branch sublist to that branch's scheduler (recursive RPC; a
-    //RemoteEventEngineScheduler when the branch is remote).
-    for (auto& entry : branchSublists) {
-        std::shared_ptr<STI::Device::Device> device;
-        std::shared_ptr<EventEngineScheduler> sched;
-        if (collection != 0 && collection->get(entry.first, device) && device != 0
-            && device->getEngineScheduler(sched) && sched != 0) {
-            sched->distributePostProcessing(entry.second, tree, shotID, jobOwnerID);
-        }
-        else {
-            localDevice->log() << "PostProcessing: branch '" << entry.first.getID()
-                               << "' is unreachable for forwarding for shot " << shotID.print() << "\n";
-        }
-    }
+    return results;
 }
 
 // void LocalEventEngineScheduler::play(const ShotID& shotID, const std::shared_ptr<Shot>& shot)

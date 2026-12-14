@@ -1,6 +1,7 @@
 #ifndef STI_DEVICE_DEVICEMESSAGE_H
 #define STI_DEVICE_DEVICEMESSAGE_H
 
+#include <sti/engine/PostProcessIdentity.h>
 #include <sti/device/DeviceID.h>
 #include <sti/device/Monitor.h>
 #include <sti/fwd/EventEngine_fwd.h>
@@ -724,6 +725,8 @@ public:
 
 	STI::Engine::ShotID shotID;
 	std::string targetName;
+	STI::Engine::PostProcessIdentity identity;
+	STI::Utils::MetaData options;
 	PostProcessingStatus status;
 	STI::Utils::MetaData results;     //empty when status == Failed
 	std::string errorMessage;         //empty when status == Success

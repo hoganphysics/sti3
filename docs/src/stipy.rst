@@ -793,7 +793,7 @@ when it finishes playing:
 
 .. code-block:: py
 
-    postProcess(target, options=None)
+    postProcess(target, options=None, *, key=None)
 
 ``target`` is a ``PostProcessTarget``.  ``options`` is an optional dictionary of
 named parameters passed to the analysis routine, such as a region of interest or
@@ -831,9 +831,24 @@ shot and group objects:
     mot = group("MOT")
     mot.postProcess(postTarget("Analysis", "MOT fit"), {"roi": [0, 0, 50, 50]})
 
-More than one request may target the same analysis device in a single shot, and
-the same target may be requested more than once; each request is queued and
-processed independently.
+Each call requests an independent analysis. The optional string ``key`` labels
+the call and is separate from the options dictionary. The callback still receives
+``(shotResult, options)``. An option named ``"key"`` passes through unchanged.
+
+.. code-block:: py
+
+    def shotmaker():
+        fit = postTarget("AnalysisDevice", "atom number")
+        postProcess(fit, {"roi": [0, 0, 50, 50]}, key="upper")
+        postProcess(fit, {"roi": [0, 50, 50, 50]}, key="lower")
+
+Repeated labels and identical options also produce independent requests.
+``shot.rootgroup().postProcessRequests()`` exposes each declaration's ``key``
+(empty for an omitted label) and ``options()``. Before resolution, ``ordinal``
+is ``None`` and ``requestId`` is empty. Resolved invocation IDs are available
+to C++ listeners on ``PostProcessingCompleteMessage``. The installed Python
+message receiver has no ``PostProcessingComplete`` listener. See
+``examples/python/postProcess/invocations.py`` for a local example.
 
 A request whose target device cannot be found on the network produces a
 non-fatal parse **warning** and is skipped; the shot still parses and plays

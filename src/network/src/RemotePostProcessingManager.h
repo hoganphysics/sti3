@@ -34,6 +34,10 @@ public:
                                const STI::Device::DeviceID& shotOwnerID,
                                const STI::Utils::MetaData& options) override;
 
+    STI::Engine::PostProcessAdmission admit(const std::string& name,
+        const STI::Engine::ShotID& shotID, const STI::Device::DeviceID& owner,
+        const STI::Utils::MetaData& options, const STI::Engine::PostProcessIdentity& identity) override;
+
     void stop() override;
 
     bool ping() const;

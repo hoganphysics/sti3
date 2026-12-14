@@ -1,3 +1,4 @@
+#include "convert/Convert_PostProcessing.h"
 #include "TEventEngineScheduler_i.h"
 
 #include <sti/device/Device.h>
@@ -263,7 +264,7 @@ void TEventEngineScheduler_i::addJob(const ::STI::TNetwork::TEventEngineJob& new
 	}
 }
 
-void TEventEngineScheduler_i::distributePostProcessing(const TPostProcessRequestSeq& requests, const TEventEngineDependencyTree& tree,
+STI::TNetwork::TPostProcessAdmissions* TEventEngineScheduler_i::distributePostProcessingV2(const TPostProcessRequestSeq& requests, const TEventEngineDependencyTree& tree,
 													   const TShotID& shotID, const TDeviceID& jobOwnerID)
 {
 	if (engineScheduler != 0) {
@@ -274,9 +275,14 @@ void TEventEngineScheduler_i::distributePostProcessing(const TPostProcessRequest
 		auto localTree = std::make_shared<EventEngineDependencyTree>();
 		convert<TEventEngineDependencyTree, EventEngineDependencyTree>(tree, *localTree);
 
-		engineScheduler->distributePostProcessing(localRequests, localTree,
+		auto reply = engineScheduler->distributePostProcessing(localRequests, localTree,
 			convert<TShotID, ShotID>(shotID), convert<TDeviceID, DeviceID>(jobOwnerID));
+		TPostProcessAdmissions_var results(new TPostProcessAdmissions());
+		results->length(reply.size());
+		for (CORBA::ULong i = 0; i < results->length(); ++i) results[i] = STI::Network::toWire(reply[i]);
+		return results._retn();
 	}
+	return new TPostProcessAdmissions();
 }
 
 void TEventEngineScheduler_i::cancelJob(const ::STI::TNetwork::TEngineJobID& jobID)

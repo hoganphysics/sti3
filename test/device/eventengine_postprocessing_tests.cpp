@@ -26,6 +26,10 @@
 #include <sti/utils/MixedValue.h>
 
 #include "LocalEventEngineScheduler.h"
+#include "LocalPostProcessingManager.h"
+#include <sti/device/DeviceMessageReceiver.h>
+#include <sti/device/PersistenceManager.h>
+#include <future>
 #include "EventEngineDependencyTree.h"
 #include "StackTrace.h"
 
@@ -35,6 +39,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <system_error>
 
 using STI::Device::ChannelType;
 using STI::Device::Device;
@@ -392,6 +397,36 @@ TEST_CASE("Post-processing request routes through a two-level hierarchy to a nes
     CHECK(dispatched);
     CHECK(ppCalls.load() == 1);
     CHECK(gotShotResult.load());   //pulled across the hierarchy from the owner (declared as partner)
+
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::shared_ptr<STI::Device::PostProcessingManager> base;
+    REQUIRE(player->getPostProcessingManager(base));
+    auto owner = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(base);
+    REQUIRE(owner);
+    std::shared_ptr<EventEngineJob> job;
+    REQUIRE(scheduler->getJob(EngineJobID(parseStatus.pid), job));
+    std::shared_ptr<STI::Engine::EventEngineDependencyTree> tree;
+    REQUIRE(job->getDependencies(tree));
+    STI::Engine::PostProcessRequest rejected(
+        PostProcessTarget(STI::Engine::RawEventTargetDevice(analysis->getID()), "missing"), {});
+    rejected.identity = {"post/1", 1, "upper"};
+    auto replies = scheduler->distributePostProcessing({rejected, rejected}, tree, playStatus.sid, player->getID());
+    REQUIRE(replies.size() == 2);
+    CHECK(replies[0] == Admission::Accepted);
+    CHECK(replies[1] == Admission::Duplicate);
+    for (int i = 0; i < 200 && !owner->forwardedAdmission(playStatus.sid, "post/1"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(owner->forwardedAdmission(playStatus.sid, "post/0") == Admission::Accepted);
+    CHECK(owner->forwardedAdmission(playStatus.sid, "post/1") == Admission::Rejected);
+    REQUIRE(analysis->getPostProcessingManager(base));
+    auto destination = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(base);
+    REQUIRE(destination);
+    auto failure = destination->outcome(playStatus.sid, "post/1");
+    REQUIRE(failure);
+    CHECK(failure->identity.key == "upper");
+    CHECK(failure->status == STI::Device::PostProcessingStatus::Failed);
+    CHECK_FALSE(owner->outcome(playStatus.sid, "post/1"));
 }
 
 TEST_CASE("Missing post-processing target warns but the shot still plays", "[postprocessing][eventengine]")
@@ -455,4 +490,287 @@ TEST_CASE("Missing hard-timed device still hard-errors (separate from post-proce
     auto playJob = findCompletedPlayJob(*scheduler, playStatus.sid);
     REQUIRE(playJob != nullptr);
     CHECK(hasPlayError(playJob->getPlayMessages(), "Cannot Play Abstract Shot"));
+}
+
+TEST_CASE("Repeated fits stay independent while subsequent shots save and signal PlayComplete", "[postprocessing][eventengine]")
+{
+    using namespace std::chrono_literals;
+    using Message = STI::Device::EngineSchedulerMessage;
+    auto player = std::make_shared<PlayingDevice>("PPBlocked", 30, "root");
+    auto devices = distributeDevices({player});
+    auto scheduler = schedulerFor(*player);
+    auto release = std::make_shared<std::promise<void>>();
+    auto gate = release->get_future().share();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    auto plays = std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<STI::Device::DeviceMessageReceiver> receiver;
+    REQUIRE(player->getMessageReceiver(receiver));
+    receiver->addListener<Message>(player->getID(), "play-counter", [plays](const std::shared_ptr<Message>& m) {
+        if (m->schedulerMessageType == Message::SchedulerMessageType::PlayComplete) ++*plays;
+    });
+    player->addPostProcessingTarget("fit", [gate, calls](const auto&, const MetaData& options) {
+        if (++*calls == 1) gate.wait_for(15s);
+        return options;
+    });
+    std::shared_ptr<STI::Device::PersistenceManager> persistence;
+    REQUIRE(player->getPersistenceManager(persistence));
+    std::shared_ptr<STI::Device::PostProcessingManager> base;
+    REQUIRE(player->getPostProcessingManager(base));
+    auto manager = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(base);
+    REQUIRE(manager);
+
+    PostProcessTarget target(STI::Engine::RawEventTargetDevice(player->getID()), "fit");
+    std::vector<ShotID> ids;
+    for (int i = 0; i < 3; ++i) {
+        ShotConfig config;
+        config.jobSourceID.user = "postprocess-test";
+        config.jobSourceID.machine = "localhost";
+        auto group = std::make_shared<RawEventGroup>("root", "");
+        group->addEvent(RawEventTarget(player->getID(), 0), 10.0, MixedValue(1.0), RawEventType::Play);
+        MetaData options;
+        options.addMetaData("scale", MixedValue(0.5));
+        group->addPostProcessRequest(target, options, StackTrace(), "roi");
+        group->addPostProcessRequest(target, options, StackTrace(), "roi");
+        auto parsed = scheduler->parse(scheduler->createShot(config, group));
+        REQUIRE(waitForParseTerminal(*scheduler, parsed.pid) == EngineJobStatus::Completed);
+        auto played = scheduler->play(parsed.pid, config.jobSourceID);
+        REQUIRE(waitForShotTerminal(*scheduler, played.sid) == EngineJobStatus::Completed);
+        CHECK(persistence->findShot(played.sid));
+        ids.push_back(played.sid);
+        for (int j = 0; j < 200 && (*calls == 0 || *plays <= i); ++j) std::this_thread::sleep_for(5ms);
+        CHECK(*calls == 1);
+        CHECK(*plays == i + 1);
+    }
+    CHECK(player->playCount == 3);
+    release->set_value();
+    for (int j = 0; j < 200 && !manager->outcome(ids.back(), "post/1"); ++j) std::this_thread::sleep_for(5ms);
+    CHECK(*calls == 6);
+    for (const auto& id : ids) {
+        for (unsigned i = 0; i < 2; ++i) {
+            auto outcome = manager->outcome(id, "post/" + std::to_string(i));
+            REQUIRE(outcome);
+            CHECK(outcome->identity.ordinal == i);
+            CHECK(outcome->identity.key == "roi");
+            CHECK(outcome->status == STI::Device::PostProcessingStatus::Success);
+            CHECK_FALSE(outcome->results.contains("key"));
+            CHECK(outcome->results.getMetaData("scale").getDouble() == 0.5);
+        }
+    }
+}
+
+TEST_CASE("A lost route settles only the unreachable invocation", "[postprocessing][eventengine]")
+{
+    using Admission = STI::Engine::PostProcessAdmission;
+    using Request = STI::Engine::PostProcessRequest;
+    auto player = std::make_shared<PlayingDevice>("PPRoute", 31, "root");
+    auto scheduler = schedulerFor(*player);
+    std::shared_ptr<STI::Device::PostProcessingManager> base;
+    REQUIRE(player->getPostProcessingManager(base));
+    auto manager = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(base);
+    REQUIRE(manager);
+    Request lost(PostProcessTarget(STI::Engine::RawEventTargetDevice(DeviceID("lost", "localhost", 2)), "fit"), {});
+    Request local(PostProcessTarget(STI::Engine::RawEventTargetDevice(player->getID()), "missing"), {});
+    lost.identity = {"post/4", 4, "roi"};
+    local.identity = {"post/5", 5, "roi"};
+    ShotID id;
+    auto reply = scheduler->distributePostProcessing({lost, local, local}, nullptr, id, player->getID());
+    REQUIRE(reply.size() == 3);
+    CHECK(reply[0] == Admission::Unreachable);
+    CHECK(reply[1] == Admission::Rejected);
+    CHECK(reply[2] == Admission::Duplicate);
+    REQUIRE(manager->outcome(id, "post/4"));
+    REQUIRE(manager->outcome(id, "post/5"));
+    CHECK(manager->outcome(id, "post/4")->errorMessage.find("route") != std::string::npos);
+    CHECK(manager->outcome(id, "post/5")->errorMessage.find("unregistered") != std::string::npos);
+}
+
+TEST_CASE("Routing worker startup failure settles one fit and preserves PlayComplete", "[postprocessing][eventengine]")
+{
+    using namespace std::chrono_literals;
+    using Manager = STI::Device::LocalPostProcessingManager;
+    using Admission = STI::Engine::PostProcessAdmission;
+    using Message = STI::Device::EngineSchedulerMessage;
+
+    class FailOnceManager : public Manager
+    {
+    public:
+        using Manager::Manager;
+        std::thread launchRoutingWorker(std::function<void()> run) override
+        {
+            if (first) {
+                first = false;
+                throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+            }
+            return std::thread(std::move(run));
+        }
+        bool first = true;
+    };
+    class Player : public PlayingDevice
+    {
+    public:
+        using PlayingDevice::PlayingDevice;
+        std::shared_ptr<Manager> manager = std::make_shared<FailOnceManager>(getID(), nullptr, nullptr, nullptr);
+        bool getPostProcessingManager(std::shared_ptr<STI::Device::PostProcessingManager>& result) override
+        {
+            result = manager;
+            return true;
+        }
+    };
+
+    auto player = std::make_shared<Player>("PPStart", 32, "root");
+    auto analysis = std::make_shared<PlayingDevice>("PPRetry", 33, player->getID().getID());
+    analysis->addPartner(player->getID());
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    analysis->addPostProcessingTarget("fit", [calls](const auto&, const auto&) {
+        ++*calls;
+        return MetaData();
+    });
+    auto devices = distributeDevices({player, analysis});
+    auto scheduler = schedulerFor(*player);
+    auto plays = std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<STI::Device::DeviceMessageReceiver> receiver;
+    REQUIRE(player->getMessageReceiver(receiver));
+    receiver->addListener<Message>(player->getID(), "startup", [plays](const std::shared_ptr<Message>& m) {
+        if (m->schedulerMessageType == Message::SchedulerMessageType::PlayComplete) ++*plays;
+    });
+
+    auto group = std::make_shared<RawEventGroup>("root", "");
+    group->addEvent(RawEventTarget(player->getID(), 0), 10.0, MixedValue(1.0), RawEventType::Play);
+    PostProcessTarget target(STI::Engine::RawEventTargetDevice(analysis->getID()), "fit");
+    group->addPostProcessRequest(target, {}, StackTrace());
+    group->addPostProcessRequest(target, {}, StackTrace());
+    ShotConfig config;
+    config.jobSourceID.user = "startup-test";
+    config.jobSourceID.machine = "localhost";
+    auto parsed = scheduler->parse(scheduler->createShot(config, group));
+    REQUIRE(waitForParseTerminal(*scheduler, parsed.pid) == EngineJobStatus::Completed);
+    auto played = scheduler->play(parsed.pid, config.jobSourceID);
+    REQUIRE(waitForShotTerminal(*scheduler, played.sid) == EngineJobStatus::Completed);
+    auto manager = player->manager;
+    for (int i = 0; i < 400 && (!*plays || !*calls || !manager->forwardedAdmission(played.sid, "post/1")); ++i)
+        std::this_thread::sleep_for(5ms);
+
+    CHECK(*plays == 1);
+    CHECK(*calls == 1);
+    CHECK(manager->forwardedAdmission(played.sid, "post/0") == Admission::Unreachable);
+    auto failure = manager->outcome(played.sid, "post/0");
+    REQUIRE(failure);
+    CHECK(failure->status == STI::Device::PostProcessingStatus::Failed);
+    CHECK(failure->errorMessage.find("routing worker") != std::string::npos);
+    CHECK(manager->forward({"fit", played.sid, player->getID(), {}, {"post/0", 0}}, {}) == Admission::Duplicate);
+    CHECK(manager->forwardedAdmission(played.sid, "post/1") == Admission::Accepted);
+}
+
+TEST_CASE("Replaying one parse runs each fit once per ShotID", "[postprocessing][eventengine]")
+{
+    using namespace std::chrono_literals;
+    auto player = std::make_shared<PlayingDevice>("PPReplay", 34, "root");
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    player->addPostProcessingTarget("fit", [calls](const auto&, const auto&) {
+        ++*calls;
+        return MetaData();
+    });
+    auto devices = distributeDevices({player});
+    auto scheduler = schedulerFor(*player);
+    std::shared_ptr<STI::Device::PostProcessingManager> base;
+    REQUIRE(player->getPostProcessingManager(base));
+    auto manager = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(base);
+    REQUIRE(manager);
+    PostProcessTarget target(STI::Engine::RawEventTargetDevice(player->getID()), "fit");
+    auto shot = makeShot(*scheduler, player->getID(), &target);
+    auto parsed = scheduler->parse(shot);
+    REQUIRE(waitForParseTerminal(*scheduler, parsed.pid) == EngineJobStatus::Completed);
+    std::vector<ShotID> ids;
+    for (int i = 0; i < 2; ++i) {
+        auto played = scheduler->play(parsed.pid, shot->getShotConfig().jobSourceID);
+        REQUIRE(waitForShotTerminal(*scheduler, played.sid) == EngineJobStatus::Completed);
+        ids.push_back(played.sid);
+        for (int j = 0; j < 400 && !manager->outcome(played.sid, "post/0"); ++j)
+            std::this_thread::sleep_for(5ms);
+        auto outcome = manager->outcome(played.sid, "post/0");
+        REQUIRE(outcome);
+        CHECK(outcome->status == STI::Device::PostProcessingStatus::Success);
+        CHECK(manager->admit("fit", played.sid, player->getID(), {}, outcome->identity)
+              == STI::Engine::PostProcessAdmission::Duplicate);
+        CHECK(*calls == i + 1);
+    }
+    CHECK_FALSE(ids.front() == ids.back());
+    CHECK(player->playCount == 2);
+}
+
+TEST_CASE("Forwarding assigns separate IDs before routing identical unnumbered requests", "[postprocessing][eventengine]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    using Manager = STI::Device::LocalPostProcessingManager;
+    auto player = std::make_shared<PlayingDevice>("PPOwner", 35, "root");
+    auto analysis = std::make_shared<PlayingDevice>("PPFit", 36, player->getID().getID());
+    analysis->addPartner(player->getID());
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    analysis->addPostProcessingTarget("fit", [calls](const auto&, const auto&) {
+        ++*calls;
+        return MetaData();
+    });
+    auto devices = distributeDevices({player, analysis});
+    auto scheduler = schedulerFor(*player);
+    PostProcessTarget target(STI::Engine::RawEventTargetDevice(analysis->getID()), "fit");
+    auto shot = makeShot(*scheduler, player->getID(), &target);
+    auto parsed = scheduler->parse(shot);
+    REQUIRE(waitForParseTerminal(*scheduler, parsed.pid) == EngineJobStatus::Completed);
+    std::shared_ptr<EventEngineJob> job;
+    REQUIRE(scheduler->getJob(EngineJobID(parsed.pid), job));
+    std::shared_ptr<STI::Engine::EventEngineDependencyTree> tree;
+    REQUIRE(job->getDependencies(tree));
+    auto played = scheduler->play(parsed.pid, shot->getShotConfig().jobSourceID);
+    REQUIRE(waitForShotTerminal(*scheduler, played.sid) == EngineJobStatus::Completed);
+
+    std::shared_ptr<STI::Device::PostProcessingManager> base;
+    REQUIRE(player->getPostProcessingManager(base));
+    auto owner = std::dynamic_pointer_cast<Manager>(base);
+    REQUIRE(owner);
+    REQUIRE(analysis->getPostProcessingManager(base));
+    auto destination = std::dynamic_pointer_cast<Manager>(base);
+    REQUIRE(destination);
+    // A caller at the destination can reserve an ID unknown to the owner.
+    const auto ownerID = player->getID();
+    REQUIRE(destination->admit("fit", played.sid, ownerID, {}, {"route/0"}) == Admission::Accepted);
+    CHECK(destination->admit("fit", played.sid, ownerID, {}, {"route/0"}) == Admission::Duplicate);
+
+    using Message = STI::Device::PostProcessingCompleteMessage;
+    std::shared_ptr<STI::Device::DeviceMessageReceiver> receiver;
+    REQUIRE(analysis->getMessageReceiver(receiver));
+    auto routed = std::make_shared<std::promise<std::vector<std::string>>>();
+    auto ready = routed->get_future();
+    receiver->addListener<Message>(analysis->getID(), "route-ids",
+        [routed, sid = played.sid, ids = std::vector<std::string>{}](const std::shared_ptr<Message>& message) mutable {
+            const auto& id = message->identity.requestId;
+            if (message->shotID == sid && id.starts_with("route/") && id != "route/0") {
+                ids.push_back(id);
+                if (ids.size() == 2) routed->set_value(ids);
+            }
+        });
+    STI::Engine::PostProcessRequest request(target, {});
+    auto retry = request;
+    retry.identity.requestId = "post/0";
+    auto replies = scheduler->distributePostProcessing({request, request, retry}, tree, played.sid, player->getID());
+    REQUIRE(replies.size() == 3);
+    CHECK(replies[0] == Admission::Accepted);
+    CHECK(replies[2] == Admission::Duplicate);
+    REQUIRE(replies[1] == Admission::Accepted);
+    REQUIRE(ready.wait_for(2s) == std::future_status::ready);
+    auto ids = ready.get();
+    CHECK(ids.front() != ids.back());
+    ids.push_back("post/0");
+    for (const auto& id : ids) {
+        for (int i = 0; i < 400 && (!destination->outcome(played.sid, id) ||
+             !owner->forwardedAdmission(played.sid, id)); ++i)
+            std::this_thread::sleep_for(5ms);
+        CHECK(owner->forwardedAdmission(played.sid, id) == Admission::Accepted);
+        auto outcome = destination->outcome(played.sid, id);
+        REQUIRE(outcome);
+        CHECK(outcome->identity.requestId == id);
+        CHECK(outcome->status == STI::Device::PostProcessingStatus::Success);
+    }
+    REQUIRE(destination->outcome(played.sid, "route/0"));
+    CHECK(*calls == 4);
 }

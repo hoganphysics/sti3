@@ -1,3 +1,4 @@
+#include "Convert_PostProcessing.h"
 #include "Convert_DeviceMessage.h"
 #include "Convert_Monitor.h"
 #include "Convert_EventEngine.h"
@@ -809,6 +810,8 @@ bool STI::Network::convert<TPostProcessingCompleteMessage, std::shared_ptr<PostP
 		convert<TDeviceTrace, DeviceTrace>(tMessage.base.sourceTrace));
 
 	deviceMessage->shotID = convert<TShotID, ShotID>(tMessage.shotID);
+	deviceMessage->identity = fromWire(tMessage.identity);
+	deviceMessage->options = MetaData(convert<TMixedValue, MixedValue>(tMessage.options));
 	deviceMessage->targetName = convert<CORBA::String_member, std::string>(tMessage.targetName);
 	deviceMessage->status = convert<TPostProcessingStatus, PostProcessingStatus>(tMessage.status);
 	deviceMessage->results = MetaData(convert<TMixedValue, MixedValue>(tMessage.results));
@@ -826,6 +829,8 @@ bool STI::Network::convert<std::shared_ptr<PostProcessingCompleteMessage>, TPost
 	}
 
 	tMessage.shotID = convert<ShotID, TShotID>(deviceMessage->shotID);
+	tMessage.identity = toWire(deviceMessage->identity);
+	tMessage.options = convert<MixedValue, TMixedValue>(deviceMessage->options.getMetaData());
 	tMessage.targetName = convert<std::string, CORBA::String_member>(deviceMessage->targetName);
 	tMessage.status = convert<PostProcessingStatus, TPostProcessingStatus>(deviceMessage->status);
 	tMessage.results = convert<MixedValue, TMixedValue>(deviceMessage->results.getMetaData());

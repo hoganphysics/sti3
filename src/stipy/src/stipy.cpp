@@ -260,12 +260,12 @@ void STI::Python::set_trigger(const STI::Device::DeviceID& deviceID, const Stack
     }
 }
 
-void STI::Python::postProcess(const STI::Engine::PostProcessTarget& target, const pybind11::object& options, const StackTrace& stackTrace)
+void STI::Python::postProcess(const STI::Engine::PostProcessTarget& target, const pybind11::object& options, const StackTrace& stackTrace, const std::string& key)
 {
     auto stipy = STIPyGlobal::getInstance();
 
     if (stipy != 0) {
-        stipy->postProcess(target, options, stackTrace);
+        stipy->postProcess(target, options, stackTrace, key);
     }
 }
 

@@ -1,3 +1,6 @@
+#include <pybind11/embed.h>
+#include <pybind11/functional.h>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include "../../src/device/src/LocalPostProcessingManager.h"
@@ -14,6 +17,7 @@
 #include <sti/utils/MetaData.h>
 
 #include <atomic>
+#include <future>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -312,4 +316,299 @@ TEST_CASE("LocalPostProcessingManager: multiple requests for one target queue in
     CHECK(recorder->received.size() == 2);
 
     manager.stop();
+}
+
+TEST_CASE("Stopped post-processing settles pending work before joining the active fit", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    std::atomic<int> calls{0};
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, makeStubPersistence());
+    manager.addPostProcessingTarget("fit", [&](const auto&, const auto&) {
+        if (++calls == 1) {
+            entered.set_value();
+            gate.wait_for(10s);
+        }
+        return MetaData();
+    });
+
+    ShotID shot;
+    auto deliver = [&](unsigned index) {
+        return manager.admit("fit", shot, makeDeviceID(), {}, {"post/" + std::to_string(index), index, "roi"});
+    };
+    REQUIRE(deliver(0) == Admission::Accepted);
+    REQUIRE(entered.get_future().wait_for(2s) == std::future_status::ready);
+    CHECK(deliver(0) == Admission::Duplicate);
+    CHECK(deliver(1) == Admission::Accepted);
+    auto stopping = std::async(std::launch::async, [&] { manager.stop(); });
+    CHECK(recorder->waitFor(1, 2s));
+    auto canceled = manager.outcome(shot, "post/1");
+    CHECK(canceled != nullptr);
+    if (canceled) {
+        CHECK(canceled->status == PostProcessingStatus::Failed);
+        CHECK(canceled->identity.ordinal == 1);
+        CHECK(canceled->identity.key == "roi");
+    }
+    CHECK(deliver(2) == Admission::Rejected);
+    release.set_value();
+    stopping.get();
+    CHECK(deliver(0) == Admission::Duplicate);
+    CHECK(deliver(1) == Admission::Duplicate);
+    REQUIRE(recorder->waitFor(3, 2s));
+    REQUIRE(manager.outcome(shot, "post/0"));
+    REQUIRE(manager.outcome(shot, "post/2"));
+    CHECK(manager.outcome(shot, "post/0")->status == PostProcessingStatus::Success);
+    CHECK(manager.outcome(shot, "post/2")->status == PostProcessingStatus::Failed);
+    CHECK(calls == 1);
+}
+
+TEST_CASE("Post-processing records failures without a dispatcher", "[postprocessing][localdevice]")
+{
+    using Admission = STI::Engine::PostProcessAdmission;
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, nullptr);
+    ShotID shot;
+    CHECK(manager.admit("missing", shot, makeDeviceID(), {}, {"post/0"}) == Admission::Rejected);
+    REQUIRE(manager.outcome(shot, "post/0"));
+    CHECK(manager.outcome(shot, "post/0")->status == PostProcessingStatus::Failed);
+}
+
+TEST_CASE("Slow forwarding leaves local fits independent and shutdown settles queued routes", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> entered, release, fitted;
+    auto gate = release.get_future();
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, makeStubPersistence());
+    manager.addPostProcessingTarget("fit", [&](const auto&, const auto&) {
+        fitted.set_value();
+        return MetaData();
+    });
+    ShotID id;
+    STI::Device::PostProcessWorkItem first{"fit", id, makeDeviceID(), {}, {"post/0", 0}};
+    auto next = first;
+    next.identity = {"post/1", 1};
+    REQUIRE(manager.forward(first, [&](const auto&) {
+        entered.set_value();
+        gate.wait_for(10s);
+        return Admission::Rejected;
+    }) == Admission::Accepted);
+    REQUIRE(entered.get_future().wait_for(2s) == std::future_status::ready);
+    CHECK(manager.forward(first, {}) == Admission::Duplicate);
+    CHECK(manager.forward(next, [](const auto&) { return Admission::Accepted; }) == Admission::Accepted);
+    CHECK(manager.admit("fit", id, makeDeviceID(), {}, {"post/2", 2}) == Admission::Accepted);
+    CHECK(fitted.get_future().wait_for(2s) == std::future_status::ready);
+    auto stopping = std::async(std::launch::async, [&] { manager.stop(); });
+    for (int i = 0; i < 200 && !manager.outcome(id, "post/1"); ++i) std::this_thread::sleep_for(5ms);
+    CHECK(manager.outcome(id, "post/1"));
+    release.set_value();
+    stopping.get();
+    CHECK(manager.forwardedAdmission(id, "post/0") == Admission::Rejected);
+    CHECK_FALSE(manager.outcome(id, "post/0")); // destination owns the rejection
+    CHECK(manager.forwardedAdmission(id, "post/1") == Admission::Unreachable);
+    REQUIRE(manager.outcome(id, "post/1"));
+    CHECK(manager.outcome(id, "post/1")->status == PostProcessingStatus::Failed);
+}
+
+TEST_CASE("Python callback lookup leaves native admission free while the GIL is held", "[postprocessing][stidevicepy]")
+{
+    namespace py = pybind11;
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::optional<py::scoped_interpreter> interpreter;
+    if (!Py_IsInitialized()) interpreter.emplace();
+    py::gil_scoped_acquire hold;
+    // Use a Python function so its std::function copy really needs the GIL.
+    auto callback = py::eval("lambda: None").cast<std::function<void()>>();
+    std::promise<void> entered;
+    std::atomic<int> calls{0};
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, makeStubPersistence());
+    manager.addPostProcessingTarget("fit", [callback, &entered, &calls](const auto&, const auto&) {
+        if (++calls == 1) entered.set_value();
+        py::gil_scoped_acquire acquire;
+        callback();
+        return MetaData();
+    });
+    ShotID id;
+    REQUIRE(manager.admit("fit", id, makeDeviceID(), {}, {"post/0", 0}) == Admission::Accepted);
+    auto lookup = entered.get_future().wait_for(2s);
+    auto native = std::async(std::launch::async, [&] {
+        return manager.admit("fit", id, makeDeviceID(), {}, {"post/1", 1});
+    });
+    auto admission = native.wait_for(2s);
+    // Always release before waiting for the worker, even on a regression.
+    {
+        py::gil_scoped_release release;
+        native.wait();
+        manager.stop();
+    }
+    CHECK(lookup == std::future_status::ready);
+    CHECK(admission == std::future_status::ready);
+    CHECK(native.get() == Admission::Accepted);
+    REQUIRE(manager.outcome(id, "post/0"));
+    CHECK(manager.outcome(id, "post/0")->status == PostProcessingStatus::Success);
+}
+
+namespace
+{
+void checkFitShutdown(bool externalFirst)
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> entered, requestStop, stopped, finish;
+    auto gate = requestStop.get_future();
+    auto returning = finish.get_future();
+    std::atomic<int> calls{0};
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, makeStubPersistence());
+    manager.addPostProcessingTarget("fit", [&](const auto&, const auto&) {
+        if (++calls == 1) {
+            entered.set_value();
+            gate.wait_for(5s);
+            manager.stop();
+            stopped.set_value();
+            returning.wait_for(5s);
+        }
+        return MetaData();
+    });
+
+    ShotID shot;
+    auto submit = [&](const char* id) {
+        return manager.admit("fit", shot, makeDeviceID(), {}, {id});
+    };
+    REQUIRE(submit("post/0") == Admission::Accepted);
+    REQUIRE(entered.get_future().wait_for(2s) == std::future_status::ready);
+    REQUIRE(submit("post/1") == Admission::Accepted);
+
+    std::future<void> first, second;
+    auto stopExternally = [&] {
+        first = std::async(std::launch::async, [&] { manager.stop(); });
+        second = std::async(std::launch::async, [&] { manager.stop(); });
+    };
+    if (externalFirst) {
+        stopExternally();
+        CHECK(recorder->waitFor(1, 2s));
+    }
+    requestStop.set_value();
+    CHECK(stopped.get_future().wait_for(2s) == std::future_status::ready);
+    auto canceled = manager.outcome(shot, "post/1");
+    CHECK(canceled);
+    if (canceled) CHECK(canceled->status == PostProcessingStatus::Failed);
+    CHECK(submit("post/2") == Admission::Rejected);
+    CHECK_FALSE(manager.outcome(shot, "post/0"));
+    if (!externalFirst) stopExternally();
+    CHECK(first.wait_for(20ms) == std::future_status::timeout);
+    CHECK(second.wait_for(20ms) == std::future_status::timeout);
+    finish.set_value();
+    first.get();
+    second.get();
+    CHECK(calls == 1);
+    REQUIRE(manager.outcome(shot, "post/0"));
+    CHECK(manager.outcome(shot, "post/0")->status == PostProcessingStatus::Success);
+    REQUIRE(manager.outcome(shot, "post/2"));
+    CHECK(manager.outcome(shot, "post/2")->status == PostProcessingStatus::Failed);
+    CHECK(recorder->waitFor(3, 2s));
+}
+}
+
+TEST_CASE("Fit requests shutdown before external stops", "[postprocessing][localdevice]")
+{
+    checkFitShutdown(false);
+}
+
+TEST_CASE("Fit requests shutdown during concurrent external stops", "[postprocessing][localdevice]")
+{
+    checkFitShutdown(true);
+}
+
+TEST_CASE("Generated direct IDs skip explicit reservations", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    std::atomic<int> calls{0};
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, makeStubPersistence());
+    manager.addPostProcessingTarget("fit", [&](const auto&, const auto&) {
+        ++calls;
+        return MetaData();
+    });
+    ShotID shot;
+    REQUIRE(manager.admit("fit", shot, makeDeviceID(), {}, {"direct/0"}) == Admission::Accepted);
+    CHECK(manager.requestPostProcessing("fit", shot, makeDeviceID(), {}));
+    CHECK(manager.admit("fit", shot, makeDeviceID(), {}, {"direct/0"}) == Admission::Duplicate);
+    CHECK(recorder->waitFor(2, 2s));
+    manager.stop();
+    CHECK(calls == 2);
+    REQUIRE(manager.outcome(shot, "direct/0"));
+    CHECK(manager.outcome(shot, "direct/0")->status == PostProcessingStatus::Success);
+    std::lock_guard lock(recorder->mutex);
+    REQUIRE(recorder->received.size() == 2);
+    const auto& generated = recorder->received.back()->identity.requestId;
+    CHECK(generated.starts_with("direct/"));
+    CHECK(generated != "direct/0");
+    REQUIRE(manager.outcome(shot, generated));
+    CHECK(manager.outcome(shot, generated)->status == PostProcessingStatus::Success);
+}
+
+TEST_CASE("Generated direct IDs distinguish managers for the same shot", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    ShotID shot;
+    auto run = [&] {
+        auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+        auto recorder = attachRecorder(dispatcher, makeDeviceID());
+        LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, makeStubPersistence());
+        manager.addPostProcessingTarget("fit", [](const auto&, const auto&) { return MetaData(); });
+        REQUIRE(manager.requestPostProcessing("fit", shot, makeDeviceID(), {}));
+        REQUIRE(recorder->waitFor(1, 2s));
+        manager.stop();
+        std::lock_guard lock(recorder->mutex);
+        const auto& message = recorder->received.front();
+        CHECK(message->shotID == shot);
+        CHECK(message->status == PostProcessingStatus::Success);
+        return message->identity.requestId;
+    };
+    auto first = run();
+    CHECK(first != run());
+}
+
+TEST_CASE("Only fresh routes retry a confirmed ID collision", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    STI::Device::PostProcessWorkItem item{"fit", {}, makeDeviceID(), {}, {}};
+    std::vector<std::string> attempts;
+    std::promise<void> settled;
+    LocalPostProcessingManager manager(makeDeviceID(), nullptr, nullptr, nullptr);
+    SECTION("Fresh delivery") {
+        REQUIRE(manager.forward(item, [&](const auto& identity) {
+            attempts.push_back(identity.requestId);
+            if (attempts.size() == 1) return Admission::Duplicate;
+            settled.set_value();
+            return Admission::Accepted;
+        }) == Admission::Accepted);
+        REQUIRE(settled.get_future().wait_for(2s) == std::future_status::ready);
+        manager.stop();
+        REQUIRE(attempts.size() == 2);
+        CHECK(attempts.front() != attempts.back());
+        CHECK(manager.forwardedAdmission(item.shotID, attempts.front()) == Admission::Duplicate);
+        CHECK(manager.forwardedAdmission(item.shotID, attempts.back()) == Admission::Accepted);
+    }
+    SECTION("Explicit retry") {
+        item.identity.requestId = "route/0";
+        REQUIRE(manager.forward(item, [&](const auto& identity) {
+            attempts.push_back(identity.requestId);
+            if (attempts.size() == 1) settled.set_value();
+            return Admission::Duplicate;
+        }) == Admission::Accepted);
+        REQUIRE(settled.get_future().wait_for(2s) == std::future_status::ready);
+        manager.stop();
+        REQUIRE(attempts.size() == 1);
+        CHECK(manager.forwardedAdmission(item.shotID, "route/0") == Admission::Duplicate);
+    }
 }

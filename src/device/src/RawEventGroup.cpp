@@ -706,7 +706,7 @@ void RawEventGroup::addEvents(const RawEventVector& newEvents)
 }
 
 void RawEventGroup::addPostProcessRequest(const PostProcessTarget& target, const STI::Utils::MetaData& options,
-                                            const StackTrace& stackTrace)
+                                            const StackTrace& stackTrace, const std::string& key)
 {
     std::unique_lock groupLock(groupMutex);
 
@@ -716,7 +716,7 @@ void RawEventGroup::addPostProcessRequest(const PostProcessTarget& target, const
         trace = stackTraceData->addStackTrace(stackTrace);
     }
 
-    postProcessReqs.emplace_back(target, options, trace);
+    postProcessReqs.emplace_back(target, options, trace).identity.key = key;
 }
 
 void RawEventGroup::addPostProcessRequest(const PostProcessRequest& request)

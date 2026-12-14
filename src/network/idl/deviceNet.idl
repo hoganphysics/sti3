@@ -192,7 +192,7 @@ module TNetwork
 		// Tree-routed post-processing dispatch: forward the per-branch request sublist
 		// (plus the dependency tree) toward each target along the ownership chain.
 		// Thin: each delivered requestPostProcessing only enqueues and returns.
-		void distributePostProcessing(in TPostProcessRequestSeq requests, in TEventEngineDependencyTree tree,
+		TPostProcessAdmissions distributePostProcessingV2(in TPostProcessRequestSeq requests, in TEventEngineDependencyTree tree,
 									  in TShotID shotID, in TDeviceID jobOwnerID);
 
 		void cancelAll();
@@ -297,7 +297,8 @@ module TNetwork
 
 	interface TPostProcessingManager
 	{
-		boolean requestPostProcessing(in string name, in TShotID shotID, in TDeviceID shotOwnerID, in TMixedValue options);
+		TPostProcessAdmission admitV2(in string name, in TShotID shotID, in TDeviceID shotOwnerID,
+			in TMixedValue options, in TPostProcessIdentity identity);
 		void getTargets(out TPostProcessingTargetInfoSeq targets);
 
 		boolean ping();

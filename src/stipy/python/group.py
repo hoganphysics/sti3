@@ -40,8 +40,8 @@ def meas(self, target, time, value) :
 # hard-timed (unlike event()/meas()). options is a dict of named parameters.
 def postTarget(device, name) :
     return PostProcessTarget(device, name)
-def postProcess(self, target, options=None) :
-    return _addPostProcessRequest(self, target, options or {}, makeStackTrace())
+def postProcess(self, target, options=None, *, key=None) :
+    return _addPostProcessRequest(self, target, options or {}, makeStackTrace(), "" if key is None else key)
 
 
 

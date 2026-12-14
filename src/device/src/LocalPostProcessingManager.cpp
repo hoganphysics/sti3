@@ -8,6 +8,8 @@
 #include <sti/device/Logger.h>
 #include <sti/engine/ShotResult.h>
 
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
 #include <exception>
 
 using STI::Device::LocalPostProcessingManager;
@@ -24,9 +26,27 @@ using STI::Device::PersistenceManager;
 using STI::Device::DeviceMessageDispatcher;
 using STI::Device::Logger;
 using STI::Engine::ShotID;
+using STI::Engine::PostProcessAdmission;
+using STI::Engine::PostProcessIdentity;
 using STI::Engine::ShotResult;
 using STI::Utils::MetaData;
 
+
+namespace
+{
+// EventQueue::stop moves the thread handle before joining. Identify the
+// caller independently of that handle throughout both worker loops.
+thread_local const LocalPostProcessingManager* workerManager = nullptr;
+
+auto managerWorker(const LocalPostProcessingManager* manager, auto run)
+{
+    return [manager, run = std::move(run)] {
+        workerManager = manager;
+        run();
+        workerManager = nullptr;
+    };
+}
+}
 
 LocalPostProcessingManager::LocalPostProcessingManager(const DeviceID& deviceID,
                                                        const std::shared_ptr<DeviceMessageDispatcher>& dispatcher,
@@ -34,7 +54,8 @@ LocalPostProcessingManager::LocalPostProcessingManager(const DeviceID& deviceID,
                                                        const std::shared_ptr<PersistenceManager>& persistenceManager,
                                                        Logger* logger)
 : deviceID(deviceID), dispatcher(dispatcher), deviceCollection(deviceCollection),
-  persistenceManager(persistenceManager), logger(logger), workerStarted(false)
+  persistenceManager(persistenceManager), logger(logger), workerStarted(false),
+  issuer(boost::uuids::to_string(boost::uuids::random_generator{}()))
 {
 }
 
@@ -48,29 +69,22 @@ PostProcessingTargetBuilder LocalPostProcessingManager::addPostProcessingTarget(
                                                                                 PostProcessingFunction function,
                                                                                 const std::string& description)
 {
+    // Both copying and destroying a Python capture can acquire the GIL.
+    // Swap handles so a replaced callback is released after unlocking.
+    auto callback = std::make_shared<const PostProcessingFunction>(std::move(function));
     PostProcessingTargetInfo* info = nullptr;
     {
         std::unique_lock<std::mutex> lock(registryMutex);
         TargetEntry& entry = targets[name];
-        entry.function = std::move(function);
+        entry.function.swap(callback);
         entry.info.name = name;
         entry.info.description = description;
         entry.info.options.clear();   //re-registering a name resets its option hints
         info = &entry.info;
-    }
-
-    //Lazily start the worker on the first registered target so devices that never
-    //post-process don't carry an idle thread. EventQueue::start() is idempotent.
-    bool startWorker = false;
-    {
-        std::unique_lock<std::mutex> lock(registryMutex);
-        if (!workerStarted) {
+        if (!workerStarted && !stopped) {
+            startWith([this](auto run) { return std::thread(managerWorker(this, run)); });
             workerStarted = true;
-            startWorker = true;
         }
-    }
-    if (startWorker) {
-        start();
     }
 
     //The builder points into the node-stable map entry; option hints declared
@@ -90,15 +104,11 @@ std::vector<PostProcessingTargetInfo> LocalPostProcessingManager::getPostProcess
     return result;
 }
 
-bool LocalPostProcessingManager::getTarget(const std::string& name, PostProcessingFunction& function) const
+std::shared_ptr<const PostProcessingFunction> LocalPostProcessingManager::getTarget(const std::string& name) const
 {
-    std::unique_lock<std::mutex> lock(registryMutex);
+    std::lock_guard lock(registryMutex);
     auto it = targets.find(name);
-    if (it == targets.end()) {
-        return false;
-    }
-    function = it->second.function;   //copy out so the callback runs without holding the registry lock
-    return true;
+    return it == targets.end() ? nullptr : it->second.function;
 }
 
 bool LocalPostProcessingManager::requestPostProcessing(const std::string& name,
@@ -106,29 +116,143 @@ bool LocalPostProcessingManager::requestPostProcessing(const std::string& name,
                                                        const DeviceID& shotOwnerID,
                                                        const MetaData& options)
 {
+    return admit(name, shotID, shotOwnerID, options, {}) == PostProcessAdmission::Accepted;
+}
+
+PostProcessAdmission LocalPostProcessingManager::admit(const std::string& name,
+    const ShotID& shotID, const DeviceID& owner, const MetaData& options,
+    const PostProcessIdentity& identity)
+{
+    PostProcessWorkItem item{name, shotID, owner, options, identity};
+    std::string error;
     {
-        std::unique_lock<std::mutex> lock(registryMutex);
-        if (targets.find(name) == targets.end()) {
-            return false;   //not a registered target on this device; caller logs
+        std::lock_guard lock(registryMutex);
+        if (!reserve(item, "direct/")) return Admission::Duplicate;
+        if (stopped) error = "post-processing stopped";
+        else if (!targets.contains(name)) error = "unregistered post-processing target: " + name;
+        else if (!addEvent(item)) error = "post-processing queue closed";
+        else return PostProcessAdmission::Accepted;
+    }
+    dispatchComplete(item, PostProcessingStatus::Failed, {}, error);
+    return PostProcessAdmission::Rejected;
+}
+
+bool LocalPostProcessingManager::reserve(PostProcessWorkItem& item, const char* prefix)
+{
+    auto& id = item.identity.requestId;
+    if (!id.empty()) return records.try_emplace({item.shotID, id}).second;
+
+    do {
+        id = prefix + issuer + "/" + std::to_string(nextNumber++);
+    } while (!records.try_emplace({item.shotID, id}).second);
+    return true;
+}
+
+void LocalPostProcessingManager::deliverRoute(PostProcessWorkItem& item, const Delivery& deliver,
+                                               bool generated, bool active)
+{
+    // Only a definite Duplicate for a fresh, unnumbered request permits
+    // another ID. A lost reply could mean the fit is already running.
+    constexpr unsigned maxAttempts = 8;
+    for (unsigned attempt = 0; ; ++attempt) {
+        Admission result = Admission::Unreachable;
+        if (active && deliver && attempt < maxAttempts) {
+            try {
+                result = deliver(item.identity);
+            }
+            catch (...) {
+                // Transport exceptions are isolated to this invocation.
+            }
+        }
+        {
+            std::lock_guard guard(registryMutex);
+            records.at({item.shotID, item.identity.requestId}).forwarded = result;
+            if (generated && result == Admission::Duplicate) {
+                item.identity.requestId.clear();
+                reserve(item, "route/");
+                active = !stopped;
+                continue;
+            }
+        }
+        if (result == Admission::Unreachable) {
+            const char* error = !active ? "post-processing routing stopped" :
+                attempt == maxAttempts ? "post-processing route ID collisions" :
+                "post-processing route unavailable";
+            dispatchComplete(item, PostProcessingStatus::Failed, {}, error);
+        }
+        return;
+    }
+}
+
+PostProcessAdmission LocalPostProcessingManager::forward(PostProcessWorkItem item, Delivery deliver)
+{
+    const bool missingRoute = !deliver;
+    const bool generated = item.identity.requestId.empty();
+    std::string queueError;
+    Route route;
+    {
+        std::lock_guard lock(registryMutex);
+        if (!reserve(item, "route/")) return Admission::Duplicate;
+        route = [this, item, generated, deliver = std::move(deliver)](bool active) mutable {
+            deliverRoute(item, deliver, generated, active);
+        };
+        if (!stopped && !missingRoute) {
+            try {
+                routes.startWith([this](auto run) { return launchRoutingWorker(managerWorker(this, run)); });
+                if (routes.addEvent(route)) return Admission::Accepted;
+            }
+            catch (const std::exception& e) {
+                records.at({item.shotID, item.identity.requestId}).forwarded = Admission::Unreachable;
+                queueError = std::string("post-processing routing worker unavailable: ") + e.what();
+            }
         }
     }
+    // A missing route fails immediately. A closed queue cancels a valid route.
+    if (queueError.empty()) route(missingRoute);
+    else dispatchComplete(item, PostProcessingStatus::Failed, {}, queueError);
+    return Admission::Unreachable;
+}
 
-    PostProcessWorkItem item;
-    item.targetName = name;
-    item.shotID = shotID;
-    item.shotOwnerID = shotOwnerID;
-    item.options = options;
+std::optional<PostProcessAdmission> LocalPostProcessingManager::forwardedAdmission(
+    const ShotID& shotID, const std::string& requestId) const
+{
+    std::lock_guard lock(registryMutex);
+    auto it = records.find({shotID, requestId});
+    return it == records.end() ? std::nullopt : it->second.forwarded;
+}
 
-    addEvent(item);   //non-blocking; worker is already running (a target is registered)
-    return true;
+std::shared_ptr<const PostProcessingCompleteMessage> LocalPostProcessingManager::outcome(
+    const ShotID& shotID, const std::string& requestId) const
+{
+    std::lock_guard lock(registryMutex);
+    auto it = records.find({shotID, requestId});
+    return it == records.end() ? nullptr : it->second.outcome;
 }
 
 void LocalPostProcessingManager::stop()
 {
-    //EventQueue::stop() stops accepting work, wakes the worker, and joins it.
-    //Note: a worker mid-callback in user Python code holds the GIL; the pybind
-    //wrapper must release the GIL around stop() to avoid a join deadlock.
-    STI::Utils::EventQueue<PostProcessWorkItem>::stop();
+    std::call_once(closeOnce, [this] {
+        std::deque<Route> forwarding;
+        std::deque<PostProcessWorkItem> pending;
+        {
+            std::lock_guard lock(registryMutex);
+            stopped = true;
+            pending = closeAndTakePending();
+            forwarding = routes.closeAndTakePending();
+        }
+        for (auto& route : forwarding) route(false);
+        for (const auto& item : pending) {
+            dispatchComplete(item, PostProcessingStatus::Failed, {}, "post-processing stopped before execution");
+        }
+    });
+
+    // A worker must never join either queue or wait for a caller joining it.
+    // An external stop (including destruction) waits for both workers.
+    if (workerManager == this) return;
+    std::call_once(joinOnce, [this] {
+        routes.stop();
+        STI::Utils::EventQueue<PostProcessWorkItem>::stop();
+    });
 }
 
 bool LocalPostProcessingManager::resolveOwnerPersistenceManager(const DeviceID& shotOwnerID,
@@ -152,14 +276,11 @@ bool LocalPostProcessingManager::resolveOwnerPersistenceManager(const DeviceID& 
     return ownerPM != 0;
 }
 
-void LocalPostProcessingManager::handleEvent(const PostProcessWorkItem& item)
+void LocalPostProcessingManager::handleEvent(const PostProcessWorkItem& item) try
 {
-    PostProcessingFunction function;
-    if (!getTarget(item.targetName, function)) {
-        //Target was removed between request and execution; nothing to dispatch.
-        if (logger != 0) {
-            (*logger) << "PostProcessing: target '" << item.targetName << "' no longer registered\n";
-        }
+    auto function = getTarget(item.targetName);
+    if (!function) {
+        dispatchComplete(item, PostProcessingStatus::Failed, {}, "post-processing target removed");
         return;
     }
 
@@ -182,23 +303,14 @@ void LocalPostProcessingManager::handleEvent(const PostProcessWorkItem& item)
         return;
     }
 
-    MetaData results;
-    PostProcessingStatus status = PostProcessingStatus::Success;
-    std::string errorMessage;
-
-    try {
-        results = function(shotResult, item.options);
-    }
-    catch (const std::exception& e) {
-        status = PostProcessingStatus::Failed;
-        errorMessage = e.what();
-    }
-    catch (...) {
-        status = PostProcessingStatus::Failed;
-        errorMessage = "Unknown exception in post-processing callback";
-    }
-
-    dispatchComplete(item, status, results, errorMessage);
+    auto results = (*function)(shotResult, item.options);
+    dispatchComplete(item, PostProcessingStatus::Success, results, {});
+}
+catch (const std::exception& e) {
+    dispatchComplete(item, PostProcessingStatus::Failed, {}, e.what());
+}
+catch (...) {
+    dispatchComplete(item, PostProcessingStatus::Failed, {}, "Unknown exception in post-processing");
 }
 
 void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& item,
@@ -206,13 +318,11 @@ void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& ite
                                                   const MetaData& results,
                                                   const std::string& errorMessage)
 {
-    if (dispatcher == 0) {
-        return;
-    }
-
     STI::Device::DeviceTrace trace(deviceID);
     auto mess = std::make_shared<PostProcessingCompleteMessage>(trace);
     mess->shotID = item.shotID;
+    mess->identity = item.identity;
+    mess->options = item.options;
     mess->targetName = item.targetName;
     mess->status = status;
     if (status == PostProcessingStatus::Success) {
@@ -222,5 +332,18 @@ void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& ite
         mess->errorMessage = errorMessage;
     }
 
-    dispatcher->addMessage(mess);
+    {
+        std::lock_guard lock(registryMutex);
+        auto& recorded = records.at({item.shotID, item.identity.requestId}).outcome;
+        if (recorded) return;
+        recorded = mess;
+    }
+    if (dispatcher) {
+        try {
+            dispatcher->addMessage(std::make_shared<PostProcessingCompleteMessage>(*mess));
+        }
+        catch (...) {
+            // Broadcast is optional. Keep the recorded terminal outcome.
+        }
+    }
 }

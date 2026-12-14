@@ -99,6 +99,12 @@ void init_RawEvent(py::module& m)
 
     py::class_<PostProcessRequest>(m, "PostProcessRequest")
         .def("target", &PostProcessRequest::target)
+        .def_property_readonly("key", [](const PostProcessRequest& r) { return r.identity.key; })
+        .def_property_readonly("ordinal", [](const PostProcessRequest& r) -> py::object {
+            if (r.identity.requestId.empty()) return py::none();
+            return py::int_(r.identity.ordinal);
+        })
+        .def_property_readonly("requestId", [](const PostProcessRequest& r) { return r.identity.requestId; })
         .def("options",
             [](const PostProcessRequest& self) {
                 py::dict options;

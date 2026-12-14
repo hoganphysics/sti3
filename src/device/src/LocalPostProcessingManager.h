@@ -9,6 +9,7 @@
 #include <sti/utils/EventQueue.h>
 
 #include <map>
+#include <optional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -20,6 +21,7 @@ namespace STI
 namespace Device
 {
 
+class PostProcessingCompleteMessage;
 class DeviceMessageDispatcher;
 class PersistenceManager;
 class Logger;
@@ -35,6 +37,7 @@ struct PostProcessWorkItem
     STI::Engine::ShotID shotID;
     STI::Device::DeviceID shotOwnerID;
     STI::Utils::MetaData options;
+    STI::Engine::PostProcessIdentity identity;
 };
 
 
@@ -70,9 +73,25 @@ public:
                                const STI::Device::DeviceID& shotOwnerID,
                                const STI::Utils::MetaData& options) override;
 
+    STI::Engine::PostProcessAdmission admit(const std::string& name,
+        const STI::Engine::ShotID& shotID, const STI::Device::DeviceID& owner,
+        const STI::Utils::MetaData& options, const STI::Engine::PostProcessIdentity& identity) override;
+
+    // Only the shot owner queues forwarding. Intermediate hops return the
+    // destination admission to this worker, never to a waiting play thread.
+    using Admission = STI::Engine::PostProcessAdmission;
+    using Delivery = std::function<Admission(const STI::Engine::PostProcessIdentity&)>;
+    Admission forward(PostProcessWorkItem item, Delivery deliver);
+    std::optional<Admission> forwardedAdmission(const STI::Engine::ShotID& shotID,
+                                                const std::string& requestId) const;
+    std::shared_ptr<const PostProcessingCompleteMessage> outcome(
+        const STI::Engine::ShotID& shotID, const std::string& requestId) const;
+
     void stop() override;
 
 private:
+
+    void deliverRoute(PostProcessWorkItem& item, const Delivery& deliver, bool generated, bool active);
 
     //EventQueue worker entry point.
     void handleEvent(const PostProcessWorkItem& item) override;
@@ -82,11 +101,11 @@ private:
     //into `info` stays valid across later registrations.
     struct TargetEntry
     {
-        PostProcessingFunction function;
+        std::shared_ptr<const PostProcessingFunction> function;
         PostProcessingTargetInfo info;
     };
 
-    bool getTarget(const std::string& name, PostProcessingFunction& function) const;
+    std::shared_ptr<const PostProcessingFunction> getTarget(const std::string& name) const;
 
     //Resolve the owning device's PersistenceManager (self, or a partner reference
     //in the collection). Returns false if the owner is unreachable.
@@ -107,6 +126,33 @@ private:
     mutable std::mutex registryMutex;
     std::map<std::string, TargetEntry> targets;
     bool workerStarted;
+    bool stopped = false;
+    const std::string issuer;
+    std::uint64_t nextNumber = 0;
+    // Called under registryMutex. Never replace an explicit retry ID.
+    bool reserve(PostProcessWorkItem& item, const char* prefix);
+    std::once_flag closeOnce, joinOnce;
+    using Invocation = std::pair<STI::Engine::ShotID, std::string>;
+    struct Record
+    {
+        std::optional<Admission> forwarded;
+        std::shared_ptr<const PostProcessingCompleteMessage> outcome;
+    };
+    std::map<Invocation, Record> records;
+
+    virtual std::thread launchRoutingWorker(std::function<void()> run)
+    {
+        return std::thread(std::move(run));
+    }
+
+    using Route = std::function<void(bool)>;
+    class RoutingQueue : public STI::Utils::EventQueue<Route>
+    {
+    public:
+        using EventQueue::closeAndTakePending;
+        using EventQueue::startWith;
+        void handleEvent(const Route& route) override { route(true); }
+    } routes;
 };
 
 

@@ -112,8 +112,8 @@ def meas(channel, time, value=None, group="") :
 #def meas(channel, time, group="") :
 #    return _meas(channel, time, _makeStackTrace(), group)
 
-def postProcess(target, options=None) :
-    return _postProcess(target, options or {}, _makeStackTrace())
+def postProcess(target, options=None, *, key=None) :
+    return _postProcess(target, options or {}, _makeStackTrace(), "" if key is None else key)
 
 def set_trigger(device):
     return _set_trigger(device, _makeStackTrace())

@@ -1,6 +1,7 @@
 #ifndef STI_DEVICE_POSTPROCESSINGMANAGER_H
 #define STI_DEVICE_POSTPROCESSINGMANAGER_H
 
+#include <sti/engine/PostProcessIdentity.h>
 #include <sti/engine/ShotID.h>
 #include <sti/device/DeviceID.h>
 #include <sti/utils/MetaData.h>
@@ -100,6 +101,10 @@ public:
                                         const STI::Engine::ShotID& shotID,
                                         const STI::Device::DeviceID& shotOwnerID,
                                         const STI::Utils::MetaData& options) = 0;
+
+    virtual STI::Engine::PostProcessAdmission admit(const std::string& name,
+        const STI::Engine::ShotID& shotID, const STI::Device::DeviceID& owner,
+        const STI::Utils::MetaData& options, const STI::Engine::PostProcessIdentity& identity) = 0;
 
     virtual void stop() = 0;
 };

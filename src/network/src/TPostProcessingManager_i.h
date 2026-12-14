@@ -22,9 +22,9 @@ public:
     TPostProcessingManager_i(const std::shared_ptr<STI::Device::Device>& device);
     ~TPostProcessingManager_i();
 
-    ::CORBA::Boolean requestPostProcessing(const char* name, const ::STI::TNetwork::TShotID& shotID,
+    TPostProcessAdmission admitV2(const char* name, const ::STI::TNetwork::TShotID& shotID,
                                            const ::STI::TNetwork::TDeviceID& shotOwnerID,
-                                           const ::STI::TNetwork::TMixedValue& options);
+                                           const ::STI::TNetwork::TMixedValue& options, const TPostProcessIdentity& identity);
     void getTargets(::STI::TNetwork::TPostProcessingTargetInfoSeq_out targets);
     ::CORBA::Boolean ping();
 

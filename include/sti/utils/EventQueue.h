@@ -21,7 +21,7 @@ public:
 	virtual ~EventQueue();
 
 	//Adds event to the back of the event queue (FIFO behavior)
-	void addEvent(const Event& evt);
+	bool addEvent(const Event& evt);
 
 	//Adds event to the front of the event queue (for high priority events)
 	void addPriorityEvent(const Event& evt);
@@ -31,14 +31,36 @@ public:
 	void start();
 	void stop();
 
+protected:
+	template<class Launch>
+	void startWith(Launch launch)
+	{
+		std::lock_guard lock(fifoMutex);
+		if (running) return;
+
+		// The worker must acquire fifoMutex before it can observe running.
+		// If thread construction throws, the queue stays closed and retryable.
+		eventThread = launch([this] { eventHandlerLoop(); });
+		running = true;
+	}
+
+	// Transfer pending work to the caller before joining an in-flight handler.
+	std::deque<Event> closeAndTakePending()
+	{
+		std::lock_guard lock(fifoMutex);
+		running = false;
+		condition.notify_all();
+		std::deque<Event> pending;
+		pending.swap(fifo);
+		return pending;
+	}
+
 private:
 
 	//Interface
 	virtual void handleEvent(const Event& evt) = 0;
 	virtual bool readyToHandleEvent(const Event& evt) { return true; }
 
-	bool _isNextEventReady();
-	void wait();
 	void eventHandlerLoop();
 
 	std::deque<Event> fifo;
@@ -68,13 +90,15 @@ STI::Utils::EventQueue<Event>::~EventQueue()
 }
 
 template<class Event>
-void STI::Utils::EventQueue<Event>::addEvent(const Event& evt)
+bool STI::Utils::EventQueue<Event>::addEvent(const Event& evt)
 {
 	std::unique_lock<std::mutex> writeLock(fifoMutex);
 	if (running) {
 		fifo.push_back(evt);
 		condition.notify_all();
+		return true;
 	}
+	return false;
 }
 
 template<class Event>
@@ -98,73 +122,42 @@ void STI::Utils::EventQueue<Event>::clearEvents()
 template<class Event>
 void STI::Utils::EventQueue<Event>::start()
 {
-	std::unique_lock<std::mutex> writeLock(fifoMutex);
-	if (!running) {
-		running = true;
-		eventThread = std::thread(&EventQueue<Event>::eventHandlerLoop, this);
-	}
+	startWith([](auto run) { return std::thread(run); });
 }
 
 template<class Event>
 void STI::Utils::EventQueue<Event>::stop()
 {
-	if (!running)
-		return;
-
+	std::thread worker;
 	{
-		std::unique_lock<std::mutex> writeLock(fifoMutex);
+		std::lock_guard lock(fifoMutex);
 		running = false;
 		condition.notify_all();
+		worker = std::move(eventThread);
 	}
 
-    if(eventThread.joinable()) {
-        eventThread.join();
-    }
-}
-
-template<class Event>
-void STI::Utils::EventQueue<Event>::wait()
-{
-	std::unique_lock<std::mutex> writeLock(fifoMutex);
-
-	while (!_isNextEventReady() && running) {
-		condition.wait(writeLock);
+	if (worker.joinable()) {
+		worker.join();
 	}
-}
-
-template<class Event>
-bool STI::Utils::EventQueue<Event>::_isNextEventReady()
-{
-	if (!fifo.empty()) {
-		return readyToHandleEvent(fifo.front());
-	}
-	return false;
 }
 
 template<class Event>
 void STI::Utils::EventQueue<Event>::eventHandlerLoop()
 {
-	Event eventToHandle;
-
-	while (running)
-	{
-		wait();
-
+	for (;;) {
+		Event eventToHandle;
 		{
-			std::unique_lock<std::mutex> writeLock(fifoMutex);
-
-			if (!fifo.empty()) {	//just in case, check for events
-				eventToHandle = fifo.front();
-				fifo.pop_front();
-			}
+			std::unique_lock lock(fifoMutex);
+			condition.wait(lock, [this] {
+				return !running || (!fifo.empty() && readyToHandleEvent(fifo.front()));
+			});
+			if (!running) return;
+			eventToHandle = fifo.front();
+			fifo.pop_front();
 		}
-
-		if (running) {		//check for recent call to stop()
-			handleEvent(eventToHandle);
-		}
+		handleEvent(eventToHandle);
 	}
 }
-
 
 #endif
 

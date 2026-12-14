@@ -119,7 +119,7 @@ public:
     bool getJob(const EngineJobID& id, std::shared_ptr<EventEngineJob>& job) const;
     void addJob(const std::shared_ptr<EventEngineJob>& newJob);
 
-    void distributePostProcessing(const std::vector<PostProcessRequest>& requests,
+    std::vector<STI::Engine::PostProcessAdmission> distributePostProcessing(const std::vector<PostProcessRequest>& requests,
                                   const std::shared_ptr<EventEngineDependencyTree>& tree,
                                   const ShotID& shotID, const STI::Device::DeviceID& jobOwnerID) override;
 

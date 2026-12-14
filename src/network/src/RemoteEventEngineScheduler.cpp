@@ -1,3 +1,4 @@
+#include "convert/Convert_PostProcessing.h"
 #include "RemoteEventEngineScheduler.h"
 
 #include "generated/deviceNet.h"
@@ -451,15 +452,16 @@ void RemoteEventEngineScheduler::addJob(const std::shared_ptr<EventEngineJob>& n
 	}
 }
 
-void RemoteEventEngineScheduler::distributePostProcessing(const std::vector<PostProcessRequest>& requests,
+std::vector<STI::Engine::PostProcessAdmission> RemoteEventEngineScheduler::distributePostProcessing(const std::vector<PostProcessRequest>& requests,
 														  const std::shared_ptr<EventEngineDependencyTree>& tree,
 														  const ShotID& shotID, const DeviceID& jobOwnerID)
 {
-	std::unique_lock<std::mutex> schedulerLock(schedulerMutex);
-
-	if (isDisabled()) return;
-
-	if (tree == 0) return;
+	// Take a reference under the holder lock. A slow analysis RPC must not
+	// monopolize schedulerMutex while later shots parse or play.
+	auto remote = getTRef();
+	using Admission = STI::Engine::PostProcessAdmission;
+	std::vector<Admission> results(requests.size(), Admission::Unreachable);
+	if (CORBA::is_nil(remote) || !tree) return results;
 
 	try {
 		TPostProcessRequestSeq tRequests;
@@ -468,16 +470,15 @@ void RemoteEventEngineScheduler::distributePostProcessing(const std::vector<Post
 		TEventEngineDependencyTree tTree;
 		convert<EventEngineDependencyTree, TEventEngineDependencyTree>(*tree, tTree);
 
-		getTRef()->distributePostProcessing(tRequests, tTree,
-			convert<ShotID, TShotID>(shotID), convert<DeviceID, TDeviceID>(jobOwnerID));	//remote call
+		STI::TNetwork::TPostProcessAdmissions_var reply = remote->distributePostProcessingV2(tRequests, tTree,
+			convert<ShotID, TShotID>(shotID), convert<DeviceID, TDeviceID>(jobOwnerID));
+		if (reply->length() == results.size()) {
+			for (CORBA::ULong i = 0; i < reply->length(); ++i) results[i] = fromWire(reply[i]);
+		}
 	}
-	catch (CORBA::TRANSIENT&) {
+	catch (const CORBA::Exception&) {
 	}
-	catch (CORBA::SystemException&) {
-	}
-	catch (CORBA::Exception&)
-	{
-	}
+	return results;
 }
 
 void RemoteEventEngineScheduler::cancelJob(const EngineJobID& jobID)

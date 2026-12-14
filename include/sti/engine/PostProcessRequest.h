@@ -2,6 +2,7 @@
 #define STI_ENGINE_POSTPROCESSREQUEST_H
 
 
+#include <sti/engine/PostProcessIdentity.h>
 #include <sti/engine/PostProcessTarget.h>
 #include <sti/engine/CompressedStackTrace.h>
 #include <sti/utils/MetaData.h>
@@ -23,6 +24,8 @@ namespace Engine
 class PostProcessRequest
 {
 public:
+
+    PostProcessIdentity identity;
 
     PostProcessRequest();
     PostProcessRequest(const PostProcessTarget& target, const STI::Utils::MetaData& options);

@@ -629,11 +629,14 @@ void LocalEventEngine::resolvePostProcessRequests(const std::shared_ptr<RawEvent
 		return;
 	}
 
+	std::uint32_t ordinal = 0;
 	for (auto& request : rawRequests) {
+		const auto position = ordinal++;
 		DeviceID resolvedID;
 		if (resolvePostProcessDevice(request.target().device(), resolvedID)) {
 			STI::Engine::PostProcessTarget resolvedTarget(RawEventTargetDevice(resolvedID), request.target().name());
-			resolvedPostProcessRequests.emplace_back(resolvedTarget, request.options(), request.trace());
+			auto& resolved = resolvedPostProcessRequests.emplace_back(resolvedTarget, request.options(), request.trace());
+			resolved.identity = {"post/" + std::to_string(position), position, request.identity.key};
 		}
 		else {
 			//Non-fatal: record separately and warn. Never touches missingTargets /
@@ -650,13 +653,6 @@ void LocalEventEngine::resolvePostProcessRequests(const std::shared_ptr<RawEvent
 			warning << "\n    " << target.device().name() << " :: " << target.name();
 		}
 	}
-}
-
-std::vector<STI::Engine::PostProcessRequest> LocalEventEngine::takeResolvedPostProcessRequests()
-{
-	std::vector<STI::Engine::PostProcessRequest> requests = std::move(resolvedPostProcessRequests);
-	resolvedPostProcessRequests.clear();   //moved-from vector is valid but unspecified
-	return requests;
 }
 
 void LocalEventEngine::appendMissingTargets(EnginePlayingMessage& message) const
@@ -1578,12 +1574,10 @@ void LocalEventEngine::play(EventEngineJob& job)
 		}
 	}
 
-	//Tree-routed post-processing dispatch. The job owner's engine holds the resolved
-	//side-list (parse stashed it here) and the shot result is now persisted, so deliver
-	//each request along the dependency tree. Thin: each requestPostProcessing enqueues
-	//and returns; the analysis runs asynchronously on the target's worker thread.
+	// A parse can be played repeatedly. Keep its declarations until reset and
+	// scope each dispatch to the ShotID of this play.
 	if (isJobOwner && scheduler != nullptr && !resolvedPostProcessRequests.empty()) {
-		scheduler->distributePostProcessing(takeResolvedPostProcessRequests(), dependencyTree,
+		scheduler->distributePostProcessing(resolvedPostProcessRequests, dependencyTree,
 											jobID.sid, job.getJobOwner());
 	}
 

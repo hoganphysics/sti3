@@ -451,8 +451,18 @@ module TNetwork
 		string name;
 	};
 
+	struct TPostProcessIdentity
+	{
+		string requestId;
+		unsigned long ordinal;
+		string key;
+	};
+	enum TPostProcessAdmission { PostAccepted, PostDuplicate, PostRejected, PostUnreachable };
+	typedef sequence<TPostProcessAdmission> TPostProcessAdmissions;
+
 	struct TPostProcessRequest
 	{
+		TPostProcessIdentity identity;
 		TPostProcessTarget target;
 		TMixedValue options;
 		TStackFrameSeq trace;
@@ -797,6 +807,8 @@ module TNetwork
 
 		TShotID shotID;
 		string targetName;
+		TPostProcessIdentity identity;
+		TMixedValue options;
 		TPostProcessingStatus status;
 		TMixedValue results;		//MetaData carried as a single MixedValue; empty when Failed
 		string errorMessage;		//empty when Success

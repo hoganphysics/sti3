@@ -64,27 +64,24 @@ bool RemotePostProcessingManager::requestPostProcessing(const std::string& name,
                                                         const DeviceID& shotOwnerID,
                                                         const MetaData& options)
 {
-    std::unique_lock<std::mutex> lock(postProcessingMutex);
+    return admit(name, shotID, shotOwnerID, options, {}) == STI::Engine::PostProcessAdmission::Accepted;
+}
 
-    if (isDisabled()) return false;
-
-    bool success = false;
-
-    try {
-        success = getTRef()->requestPostProcessing(
-            name.c_str(),
-            convert<ShotID, TShotID>(shotID),
-            convert<DeviceID, TDeviceID>(shotOwnerID),
-            convert<MixedValue, TMixedValue>(options.getMetaData()));	//remote call
+STI::Engine::PostProcessAdmission RemotePostProcessingManager::admit(const std::string& name,
+    const ShotID& shotID, const DeviceID& owner, const MetaData& options,
+    const STI::Engine::PostProcessIdentity& identity)
+{
+    auto remote = getTRef();
+    if (!CORBA::is_nil(remote)) {
+        try {
+            return fromWire(remote->admitV2(name.c_str(), convert<ShotID, TShotID>(shotID),
+                convert<DeviceID, TDeviceID>(owner), convert<MixedValue, TMixedValue>(options.getMetaData()),
+                toWire(identity)));
+        }
+        catch (const CORBA::Exception&) {
+        }
     }
-    catch (CORBA::TRANSIENT&) {
-    }
-    catch (CORBA::SystemException&) {
-    }
-    catch (CORBA::Exception&) {
-    }
-
-    return success;
+    return STI::Engine::PostProcessAdmission::Unreachable;
 }
 
 void RemotePostProcessingManager::stop()

@@ -101,7 +101,7 @@ public:
     //to (never part of) the hard-timed event list, so they never enter the sequence
     //table or pull the post-processing device into the engine state-machine gating.
     void addPostProcessRequest(const PostProcessTarget& target, const STI::Utils::MetaData& options,
-                                const StackTrace& stackTrace);
+                                const StackTrace& stackTrace, const std::string& key = "");
     void addPostProcessRequest(const PostProcessRequest& request);   //add a fully-formed request (network deserialization)
     const std::vector<PostProcessRequest>& postProcessRequests() const;
 

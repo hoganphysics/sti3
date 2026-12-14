@@ -160,7 +160,7 @@ void init_RawEventGroup(py::module& m)
 
         .def("_addPostProcessRequest", //name overriden to 'postProcess' in python
             [](RawEventGroup& self, const STI::Engine::PostProcessTarget& target,
-                const py::dict& options, const StackTrace& stackTrace) {
+                const py::dict& options, const StackTrace& stackTrace, const std::string& key) {
 
                 STI::Utils::MetaData metaData;
                 for (auto item : options) {
@@ -173,8 +173,8 @@ void init_RawEventGroup(py::module& m)
                                          static_cast<const STI::Utils::MixedValue&>(value));
                 }
 
-                self.addPostProcessRequest(target, metaData, stackTrace);
-            }, py::arg("target"), py::arg("options"), py::arg("stackTrace"))
+                self.addPostProcessRequest(target, metaData, stackTrace, key);
+            }, py::arg("target"), py::arg("options"), py::arg("stackTrace"), py::arg("key") = "")
 
         .def("bindvar", [](RawEventGroup& self, const std::string& fullVarName, 
                         const pybind11::object& value) {
