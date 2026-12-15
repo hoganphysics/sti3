@@ -1,6 +1,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
+#include <future>
 
+#include "SequenceCollection.h"
+#include "SequenceRetention.h"
+#include "LocalPostProcessingManager.h"
 #include "LocalFileServer.h"
 #include "LocalPersistenceManager.h"
 #include "TransientRepository.h"
@@ -432,4 +436,442 @@ TEST_CASE("Repeated image references retain only file-backed metadata", "[sequen
     }
     scan.initial.reset();
     CHECK_FALSE(std::filesystem::exists(path));
+}
+
+TEST_CASE("Collection orders reverse replies across repeats and freezes each cutoff",
+          "[sequence][collection][retention]")
+{
+    Scan scan;
+    const PostProcessTarget target("Analysis", "mean");
+    auto ledger = scan.initial->collection(target);
+    std::vector<ShotID> shots;
+    for (int i : {4, 1, 0}) {
+        scan.save(i);
+        const auto& shot = scan.result.shots.at(SequenceIndex(i % 4, i / 4));
+        shots.push_back(shot);
+        for (unsigned ordinal : {0, 1}) {
+            STI::Utils::MetaData options;
+            options.addMetaData("roi", std::string(ordinal ? "lower" : "upper"));
+            PostProcessRequest request(target, options);
+            request.identity = {ordinal ? "a" : "z", ordinal, "same"};
+            ledger->expect(shot, request);
+            ledger->expect(shot, request);
+        }
+    }
+    REQUIRE(ledger->pending({}) == 6);
+    auto before = SequenceCollection::Clock::now();
+    STI::Utils::MetaData success;
+    success.addMetaData("mean", 2.5);
+    for (const auto& shot : shots) ledger->settle(shot, "a", &success, "");
+    auto halfway = SequenceCollection::Clock::now();
+    for (const auto& shot : shots) {
+        ledger->settle(shot, "z", nullptr, "bad image");
+        ledger->settle(shot, "z", &success, "");
+    }
+    CHECK(ledger->pending({}) == 0);
+    auto rows = ledger->rows(scan.result, SequenceCollection::Clock::time_point::max());
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[0].index == SequenceIndex(0, 0));
+    CHECK(rows[1].index == SequenceIndex(1, 0));
+    CHECK(rows[2].index == SequenceIndex(0, 1));
+    for (const auto& row : rows) {
+        REQUIRE(row.matches.size() == 2);
+        CHECK(row.shotID == scan.result.shots.at(row.index));
+        CHECK(row.matches[0].requestId == "z");
+        CHECK(row.matches[0].error == "bad image");
+        CHECK(row.matches[0].status == "failed");
+        CHECK(row.matches[1].status == "ok");
+        CHECK(row.matches[1].result->getMetaData("mean").getDouble() == 2.5);
+        CHECK(row.matches[0].key == row.matches[1].key);
+    }
+    auto early = ledger->rows(scan.result, before);
+    CHECK(early[0].matches[1].status == "timeout");
+    CHECK_FALSE(early[0].matches[1].result);
+    auto partial = ledger->rows(scan.result, halfway);
+    CHECK(partial[0].matches[0].status == "timeout");
+    CHECK(partial[0].matches[1].status == "ok");
+    auto bytes = scan.manager->sequenceRetentionUsage().retainedBytes;
+    scan.initial->sealCollections();
+    CHECK(scan.manager->sequenceRetentionUsage().retainedBytes == bytes);
+    ledger.reset();
+    CHECK(scan.manager->sequenceRetentionUsage().retainedBytes < bytes);
+}
+
+TEST_CASE("Collected rejection survives manager eviction and explicit retry",
+          "[sequence][collection][postprocessing]")
+{
+    Scan scan;
+    scan.save(0);
+    auto shot = scan.result.shots.begin()->second;
+    PostProcessRequest request(PostProcessTarget("Analysis", "unknown"), {});
+    auto ledger = scan.initial->collection(request.target());
+    request.identity = {"first", 0, "", ledger};
+    ledger->expect(shot, request);
+    STI::Device::LocalPostProcessingManager manager(scan.device, nullptr, nullptr, scan.manager);
+    auto reject = [&](const PostProcessIdentity& id) {
+        return manager.admit("unknown", shot, scan.device, {}, id);
+    };
+    REQUIRE(reject(request.identity) == PostProcessAdmission::Rejected);
+    REQUIRE(reject(request.identity) == PostProcessAdmission::Duplicate);
+    for (int i = 0; i < 4096; ++i)
+        REQUIRE(reject({std::to_string(i)}) == PostProcessAdmission::Rejected);
+    CHECK_FALSE(manager.outcome(shot, "first"));
+    CHECK(reject(request.identity) == PostProcessAdmission::Rejected);
+    REQUIRE(ledger->pending({}) == 0);
+    auto rows = ledger->rows(scan.result, SequenceCollection::Clock::now());
+    REQUIRE(rows.front().matches.size() == 1);
+    CHECK(rows.front().matches.front().status == "failed");
+    CHECK_FALSE(rows.front().matches.front().error.empty());
+}
+
+TEST_CASE("Collection quota failure leaves sequence readers usable", "[sequence][collection][retention]")
+{
+    Scan scan(4096);
+    auto ledger = scan.initial->collection(PostProcessTarget("Analysis", "mean"));
+    STI::Utils::MetaData large;
+    large.addMetaData("large", std::string(5000, 'x'));
+    PostProcessRequest request(PostProcessTarget("Analysis", "mean"), large);
+    request.identity.requestId = "large";
+    ledger->expect({}, request);
+    CHECK_THROWS_AS(ledger->rows(scan.result, SequenceCollection::Clock::now()), std::runtime_error);
+    CHECK(scan.result.retainInputs());
+    CHECK(scan.manager->sequenceRetentionUsage().retainedBytes == 0);
+}
+
+TEST_CASE("Collection freezes local binary options and results for each consumer",
+          "[sequence][collection][retention]")
+{
+    Scan scan;
+    scan.save(0);
+    auto shot = scan.result.shots.begin()->second;
+    auto bytes = std::make_shared<STI::Utils::BinaryData>();
+    auto data = bytes->allocate<char>(1);
+    *data = 'a';
+    STI::Utils::MetaData options;
+    options.addMetaData("value", STI::Utils::MixedValue(bytes));
+    PostProcessRequest request(PostProcessTarget("Analysis", "mean"), options);
+    request.identity.requestId = "first";
+    auto ledger = scan.initial->collection(request.target());
+    ledger->expect(shot, request);
+    *data = 'b';
+    ledger->settle(shot, "first", &options, "");
+    *data = 'c';
+    for (int i = 0; i < 2; ++i) {
+        auto rows = ledger->rows(scan.result, SequenceCollection::Clock::now());
+        const auto& match = rows.at(0).matches.at(0);
+        REQUIRE(match.result);
+        char* saved = nullptr;
+        REQUIRE(match.options.getMetaData("value").getBinary()->getBytes(saved));
+        CHECK(*saved == 'a');
+        *saved = 'x';
+        REQUIRE(match.result->getMetaData("value").getBinary()->getBytes(saved));
+        CHECK(*saved == 'b');
+        *saved = 'y';
+    }
+}
+
+TEST_CASE("Collection follows the replacement ID after a generated route collision",
+          "[sequence][collection][delivery]")
+{
+    using namespace std::chrono_literals;
+    using Admission = PostProcessAdmission;
+    Scan scan;
+    scan.save(0);
+    auto shot = scan.result.shots.begin()->second;
+    auto bytes = std::make_shared<STI::Utils::BinaryData>();
+    auto data = bytes->allocate<char>(1);
+    *data = 'a';
+    STI::Utils::MetaData options;
+    options.addMetaData("roi", STI::Utils::MixedValue(bytes));
+    PostProcessRequest request(PostProcessTarget("Analysis", "unknown"), options);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto ledger = scan.initial->collection(request.target());
+    request.identity.collection = ledger;
+    std::vector<std::string> attempts;
+    std::promise<void> done;
+    STI::Device::LocalPostProcessingManager destination(scan.device, nullptr, nullptr, scan.manager);
+    STI::Device::LocalPostProcessingManager owner(scan.device, nullptr, nullptr, scan.manager);
+    auto deliver = [&](const PostProcessIdentity& identity) {
+        gate.wait_for(5s);
+        attempts.push_back(identity.requestId);
+        if (attempts.size() == 1)
+            destination.admit("other", shot, scan.device, {}, {identity.requestId});
+        auto admission = destination.admit("unknown", shot, scan.device, options, identity);
+        if (admission == Admission::Rejected) done.set_value();
+        return admission;
+    };
+    REQUIRE(owner.forward({"unknown", shot, scan.device, options, request.identity}, deliver, &request)
+            == Admission::Accepted);
+    *data = 'b';
+    release.set_value();
+    REQUIRE(done.get_future().wait_for(2s) == std::future_status::ready);
+    REQUIRE(attempts.size() == 2);
+    const auto occupied = attempts.front();
+    request.identity.requestId = occupied;
+    REQUIRE(owner.forward({"unknown", shot, scan.device, options, request.identity}, deliver, &request)
+            == Admission::Duplicate);
+    owner.stop();
+    REQUIRE(attempts.size() == 2);
+    CHECK(ledger->pending({}) == 0);
+    auto rows = ledger->rows(scan.result, SequenceCollection::Clock::time_point::max());
+    REQUIRE(rows.at(0).matches.size() == 1);
+    char* saved = nullptr;
+    REQUIRE(rows.at(0).matches.front().options.getMetaData("roi").getBinary()->getBytes(saved));
+    CHECK(*saved == 'a');
+    CHECK(rows.at(0).matches.front().requestId == attempts.back());
+    CHECK(rows.at(0).matches.front().error.find("unknown") != std::string::npos);
+}
+
+TEST_CASE("Collect duplicate after recorded rejection", "[sequence][collection][delivery]")
+{
+    Scan scan;
+    scan.save(0);
+    auto shot = scan.result.shots.begin()->second;
+    PostProcessTarget target(RawEventTargetDevice(scan.device), "unregistered");
+    PostProcessRequest request(target, {});
+    request.identity.requestId = "post/0";
+    STI::Device::LocalPostProcessingManager manager(scan.device, nullptr, nullptr, scan.manager);
+    auto deliver = [&] { return manager.admit(target.name(), shot, scan.device, {}, request.identity); };
+    REQUIRE(deliver() == PostProcessAdmission::Rejected);
+    REQUIRE(manager.outcome(shot, "post/0"));
+    auto ledger = scan.initial->collection(target);
+    ledger->expect(shot, request);
+    request.identity.collection = ledger;
+    REQUIRE(deliver() == PostProcessAdmission::Duplicate);
+    CHECK(ledger->pending({}) == 0);
+    auto rows = ledger->rows(scan.result, SequenceCollection::Clock::time_point::max());
+    CHECK(rows.at(0).matches.at(0).status == "failed");
+}
+
+TEST_CASE("Keep typed options frozen at expect", "[sequence][collection][delivery]")
+{
+    Scan scan(4096);
+    scan.save(0);
+    auto shot = scan.result.shots.begin()->second;
+    PostProcessRequest request(PostProcessTarget("Analysis", "mean"), {});
+    request.identity.requestId = "post/0";
+    auto options = std::make_shared<AnalysisValue::Map>();
+    (*options)["roi"] = {std::string("upper")};
+    request.typedOptions = options;
+    auto ledger = scan.initial->collection(request.target());
+    ledger->expect(shot, request);
+    auto usage = scan.manager->sequenceRetentionUsage().retainedBytes;
+    (*options)["roi"] = {std::string("lower")};
+    (*options)["extra"] = {std::string(8192, 'x')};
+    ledger->settle(shot, "post/0", nullptr, "rejected");
+    auto rows = ledger->rows(scan.result, SequenceCollection::Clock::time_point::max());
+    auto received = rows.at(0).matches.at(0).typedOptions;
+    REQUIRE(received);
+    CHECK(scan.manager->sequenceRetentionUsage().retainedBytes == usage + std::string("rejected").size());
+    CHECK(std::get<std::string>(received->at("roi").value) == "upper");
+    CHECK(received->size() == 1);
+}
+
+TEST_CASE("Forwarded rejection settles a collector attached on retry",
+          "[sequence][collection][delivery]")
+{
+    using namespace std::chrono_literals;
+    using Admission = PostProcessAdmission;
+    Scan scan;
+    scan.save(0);
+    auto shot = scan.result.shots.begin()->second;
+    PostProcessRequest request(PostProcessTarget(RawEventTargetDevice(scan.device), "unknown"), {});
+    request.identity.requestId = "manual";
+    STI::Device::LocalPostProcessingManager destination(scan.device, nullptr, nullptr, scan.manager);
+    STI::Device::LocalPostProcessingManager owner(
+        STI::Device::DeviceID("Owner", "localhost", 12), nullptr, nullptr, scan.manager);
+    int calls = 0;
+    auto deliver = [&](const PostProcessIdentity& identity) {
+        ++calls;
+        return destination.admit("unknown", shot, scan.device, {}, identity);
+    };
+    auto send = [&] {
+        return owner.forward({"unknown", shot, scan.device, {}, request.identity}, deliver);
+    };
+    REQUIRE(send() == Admission::Accepted);
+    for (int i = 0; i < 1000 && !owner.forwardedAdmission(shot, "manual"); ++i)
+        std::this_thread::sleep_for(1ms);
+    REQUIRE(owner.forwardedAdmission(shot, "manual") == Admission::Rejected);
+    REQUIRE(destination.outcome(shot, "manual"));
+    auto ledger = scan.initial->collection(request.target());
+    ledger->expect(shot, request);
+    request.identity.collection = ledger;
+    REQUIRE(send() == Admission::Duplicate);
+    owner.stop();
+    destination.stop();
+    CHECK(calls == 1);
+    CHECK(ledger->pending({}) == 0);
+    auto rows = ledger->rows(scan.result, SequenceCollection::Clock::time_point::max());
+    REQUIRE(rows.at(0).matches.size() == 1);
+    CHECK(rows.at(0).matches.front().status == "failed");
+}
+
+TEST_CASE("Collection preserves cutoff membership and metadata across route changes",
+          "[sequence][collection][delivery]")
+{
+    using Clock = SequenceCollection::Clock;
+    Scan scan;
+    scan.save(0);
+    auto shot = scan.result.shots.begin()->second;
+    PostProcessRequest request(PostProcessTarget("Analysis", "mean"), {});
+    auto ledger = scan.initial->collection(request.target());
+    request.identity = {"manual", 0, "retry"};
+    ledger->expect(shot, request);
+    auto cutoff = Clock::now();
+    auto first = ledger->rows(scan.result, cutoff);
+    REQUIRE(first.at(0).matches.size() == 1);
+    CHECK(first.front().matches.front().status == "timeout");
+
+    // A second callback with the same deadline can execute after the
+    // partner has reported a different key or a different target.
+    SECTION("The original invocation has a different key") {
+        request.identity.key = "original";
+        ledger->reconcile(shot, "manual", &request);
+        ledger->settle(shot, "manual", nullptr, "rejected");
+        auto current = ledger->rows(scan.result, Clock::time_point::max());
+        REQUIRE(current.front().matches.size() == 1);
+        CHECK(current.front().matches.front().key == "original");
+    }
+    SECTION("The ID belongs to another target") {
+        ledger->reconcile(shot, "manual", nullptr);
+        auto current = ledger->rows(scan.result, Clock::time_point::max());
+        CHECK(current.front().matches.empty());
+    }
+    CHECK(ledger->pending({}) == 0);
+    request.identity.requestId = "late";
+    ledger->expect(shot, request);
+    auto second = ledger->rows(scan.result, cutoff);
+    REQUIRE(second.at(0).matches.size() == 1);
+    const auto& match = second.front().matches.front();
+    CHECK(match.key == "retry");
+    CHECK(match.requestId == "manual");
+    CHECK(match.status == "timeout");
+}
+
+TEST_CASE("Late collection replays binary results frozen before buffer reuse",
+          "[sequence][collection][delivery]")
+{
+    using namespace std::chrono_literals;
+    using Admission = PostProcessAdmission;
+    Scan scan;
+    scan.save(0);
+    auto shot = scan.result.shots.begin()->second;
+    PostProcessRequest request(PostProcessTarget(RawEventTargetDevice(scan.device), "analysis"), {});
+    auto bytes = std::make_shared<STI::Utils::BinaryData>();
+    auto buffer = bytes->allocate<char>(1);
+    STI::Device::LocalPostProcessingManager manager(scan.device, nullptr, nullptr, scan.manager);
+    manager.addPostProcessingTarget("analysis", [bytes, buffer](auto, const auto& options) {
+        *buffer = options.contains("reuse") ? 'b' : 'a';
+        STI::Utils::MetaData result;
+        result.addMetaData("value", STI::Utils::MixedValue(bytes));
+        return result;
+    });
+    auto run = [&](const std::string& id, const STI::Utils::MetaData& options) {
+        REQUIRE(manager.admit("analysis", shot, scan.device, options, {id}) == Admission::Accepted);
+        for (int i = 0; i < 2000 && !manager.outcome(shot, id); ++i)
+            std::this_thread::sleep_for(1ms);
+        REQUIRE(manager.outcome(shot, id));
+    };
+    run("first", {});
+    STI::Utils::MetaData reuse;
+    reuse.addMetaData("reuse", true);
+    run("second", reuse);
+    REQUIRE(*buffer == 'b');
+    auto ledger = scan.initial->collection(request.target());
+    request.identity = {"first", 0, "", ledger};
+    REQUIRE(manager.admit("analysis", shot, scan.device, {}, request.identity) == Admission::Duplicate);
+    auto rows = ledger->rows(scan.result, SequenceCollection::Clock::time_point::max());
+    const auto& match = rows.at(0).matches.at(0);
+    REQUIRE(match.result);
+    char* saved = nullptr;
+    REQUIRE(match.result->getMetaData("value").getBinary()->getBytes(saved));
+    CHECK(*saved == 'a');
+}
+
+TEST_CASE("Queued analysis uses the binary options recorded at admission",
+          "[sequence][collection][delivery]")
+{
+    using namespace std::chrono_literals;
+    using Admission = PostProcessAdmission;
+    Scan scan;
+    scan.save(0);
+    auto shot = scan.result.shots.begin()->second;
+    auto bytes = std::make_shared<STI::Utils::BinaryData>();
+    auto data = bytes->allocate<char>(1);
+    *data = 'a';
+    STI::Utils::MetaData options;
+    options.addMetaData("roi", STI::Utils::MixedValue(bytes));
+    PostProcessRequest request(PostProcessTarget(RawEventTargetDevice(scan.device), "mean"), options);
+    auto ledger = scan.initial->collection(request.target());
+    request.identity = {"second", 1, "", ledger};
+    std::promise<void> release, started;
+    auto gate = release.get_future().share();
+    STI::Device::LocalPostProcessingManager manager(scan.device, nullptr, nullptr, scan.manager);
+    manager.addPostProcessingTarget("mean", [&](auto, const auto& opts) {
+        STI::Utils::MetaData result;
+        if (!opts.contains("roi")) {
+            started.set_value();
+            gate.wait_for(5s);
+        }
+        else {
+            char* actual = nullptr;
+            opts.getMetaData("roi").getBinary()->getBytes(actual);
+            result.addMetaData("used", std::string(1, *actual));
+        }
+        return result;
+    });
+    REQUIRE(manager.admit("mean", shot, scan.device, {}, {"first"}) == Admission::Accepted);
+    REQUIRE(started.get_future().wait_for(2s) == std::future_status::ready);
+    REQUIRE(manager.admit({"mean", shot, scan.device, options, request.identity}, &request) == Admission::Accepted);
+    *data = 'b';
+    release.set_value();
+    for (int i = 0; i < 2000 && ledger->pending({}); ++i) std::this_thread::sleep_for(1ms);
+    REQUIRE(ledger->pending({}) == 0);
+    auto rows = ledger->rows(scan.result, SequenceCollection::Clock::time_point::max());
+    auto& match = rows.at(0).matches.at(0);
+    REQUIRE(match.result);
+    char* saved = nullptr;
+    REQUIRE(match.options.getMetaData("roi").getBinary()->getBytes(saved));
+    CHECK(*saved == 'a');
+    CHECK(match.result->getMetaData("used").getString() == std::string(1, *saved));
+}
+
+TEST_CASE("A timed-out partner ID stays protected until callback return",
+          "[sequence][collection][delivery]")
+{
+    using namespace std::chrono_literals;
+    using Admission = PostProcessAdmission;
+    using STI::Device::LocalPostProcessingManager;
+    Scan scan;
+    scan.save(0);
+    auto shot = scan.result.shots.begin()->second;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    LocalPostProcessingManager partner(scan.device, nullptr, nullptr, scan.manager);
+    LocalPostProcessingManager owner(scan.device, nullptr, nullptr, scan.manager);
+    partner.configure(1, 5000, 100);
+    partner.addPostProcessingTarget("mean", [gate](auto, const auto&) {
+        gate.wait_for(10s);
+        return STI::Utils::MetaData{};
+    });
+    auto route = [&](const PostProcessIdentity& identity) {
+        return partner.admit("mean", shot, scan.device, {}, identity);
+    };
+    STI::Device::PostProcessWorkItem item{"mean", shot, scan.device, {}, {"held"}};
+    REQUIRE(owner.forward(item, route) == Admission::Accepted);
+    for (int i = 0; i < 2000 && !partner.outcome(shot, "held"); ++i)
+        std::this_thread::sleep_for(1ms);
+    REQUIRE(partner.outcome(shot, "held"));
+    REQUIRE(partner.outcome(shot, "held")->errorMessage == "post-processing fit timeout");
+    for (int i = 0; i < 4096; ++i)
+        REQUIRE(owner.admit("missing", shot, scan.device, {}, {std::to_string(i)}) == Admission::Rejected);
+    REQUIRE(owner.forward(item, {}) == Admission::Duplicate);
+    release.set_value();
+    for (int i = 0; i < 2000 && partner.state().stalled; ++i)
+        std::this_thread::sleep_for(1ms);
+    REQUIRE_FALSE(partner.state().stalled);
+    CHECK(owner.state().records == 4096);
+    CHECK(owner.outcome(shot, "0"));
+    CHECK(owner.forward(item, {}) == Admission::Unreachable);
 }

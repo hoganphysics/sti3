@@ -1,4 +1,8 @@
+#include "SequenceCollection.h"
+#include "SequenceOverrides.h"
 #include "SequenceRetention.h"
+
+#include <algorithm>
 
 #include <sti/engine/ShotRepository.h>
 #include <sti/engine/ShotResult.h>
@@ -35,19 +39,21 @@ struct Payload {
         }
     }
 
-    void inspect(const Utils::MixedValue& value)
+    void inspect(const Utils::MixedValue& value, bool metadata = false)
     {
         using Utils::MixedValueType;
         add(sizeof(value));
         switch (value.getType()) {
         case MixedValueType::Vector:
-            for (const auto& item : value.getVector()) inspect(item);
+            for (const auto& item : value.getVector()) inspect(item, metadata);
             break;
         case MixedValueType::File:
-            file(value.getFileID());
+            if (metadata) add(value.getFileID().getFullFilename().size());
+            else file(value.getFileID());
             break;
         case MixedValueType::Image:
             if (!value.getImage()) throw std::runtime_error("Missing image");
+            if (metadata) throw std::runtime_error("Cannot retain mutable image metadata");
             file(value.getImage()->getFileID());
             break;
         case MixedValueType::Binary:
@@ -66,6 +72,20 @@ struct Payload {
         }
     }
 
+    void inspect(const AnalysisValue& value)
+    {
+        add(sizeof(value));
+        if (auto text = std::get_if<std::string>(&value.value)) add(text->size());
+        if (auto list = std::get_if<AnalysisValue::List>(&value.value))
+            for (const auto& item : *list) inspect(item);
+        if (auto map = std::get_if<AnalysisValue::Map>(&value.value))
+            for (const auto& [key, item] : *map) {
+                add(key.size());
+                inspect(item);
+            }
+    }
+
+    Payload() = default;
     explicit Payload(const ShotResult& shot)
     {
         add(sizeof(shot));
@@ -232,6 +252,201 @@ std::shared_ptr<const SequenceResult> SequenceRetention::snapshot(const Sequence
     auto run = runs.find(id);
     if (run == runs.end()) return {};
     return run->second.frozen ? run->second.frozen : run->second.submission;
+}
+
+std::shared_ptr<SequenceCollection> SequenceInputs::collection(const PostProcessTarget& target)
+{
+    std::lock_guard lock(collectionMutex);
+    auto& ledger = collections[target];
+    if (!ledger) ledger = std::make_shared<SequenceCollection>(shared_from_this());
+    return ledger;
+}
+
+void SequenceInputs::sealCollections()
+{
+    decltype(collections) retired;
+    std::lock_guard lock(collectionMutex);
+    retired.swap(collections);
+}
+
+void SequenceInputs::releaseCollection(uint64_t bytes)
+{
+    std::lock_guard lock(registry->mutex);
+    registry->runs.at(id).bytes -= bytes;
+    registry->retained -= bytes;
+}
+
+SequenceCollection::~SequenceCollection()
+{
+    if (auto guard = inputs.lock()) guard->releaseCollection(bytes);
+}
+
+void SequenceCollection::expect(const ShotID& shot, const PostProcessRequest& request)
+{
+    std::lock_guard lock(mutex);
+    expectLocked(shot, request, nextOrder++, Clock::now());
+}
+
+void SequenceCollection::reconcile(const ShotID& shot, const std::string& id,
+                                   const PostProcessRequest* replacement)
+{
+    std::unique_lock lock(mutex);
+    auto& row = entries[shot];
+    auto slot = row.find(id);
+    const auto now = Clock::now();
+    auto order = nextOrder++;
+    if (slot != row.end()) {
+        // A retained result remains authoritative even after manager eviction.
+        if (!slot->second.match.status.empty()) return;
+        order = slot->second.order.second;
+        retired[shot].emplace_back(now, std::move(slot->second));
+        row.erase(slot);
+        --outstanding;
+    }
+    if (replacement) expectLocked(shot, *replacement, order, now);
+    auto signal = exceeded || !outstanding ? listener.lock() : nullptr;
+    lock.unlock();
+    if (signal) signal->notify();
+}
+
+void SequenceCollection::expectLocked(const ShotID& shot, const PostProcessRequest& request,
+                                      size_t order, Clock::time_point admitted)
+{
+    const auto& identity = request.identity;
+    if (exceeded || entries[shot].contains(identity.requestId)) return;
+    Payload cost;
+    cost.add(sizeof(Slot) + identity.requestId.size() + identity.key.size());
+    try {
+        cost.inspect(request.options().getMetaData(), true);
+        if (request.typedOptions)
+            for (const auto& [key, value] : *request.typedOptions) {
+                cost.add(key.size());
+                cost.inspect(value);
+            }
+    } catch (const std::exception&) {
+        exceeded = admitted;
+        return;
+    }
+    auto guard = inputs.lock();
+    if (!guard || !guard->reserveCollection(cost.bytes)) {
+        exceeded = admitted;
+        return;
+    }
+    bytes += cost.bytes;
+    SequenceMatch match;
+    match.requestId = identity.requestId;
+    if (!identity.key.empty()) match.key = identity.key;
+    if (request.typedOptions)
+        match.typedOptions = std::make_shared<const AnalysisValue::Map>(*request.typedOptions);
+    try {
+        match.options = copySequenceMetadata(request.options());
+    } catch (const std::invalid_argument&) {
+        exceeded = admitted;
+        return;
+    }
+    auto& row = entries[shot];
+    row.emplace(identity.requestId, Slot{{identity.ordinal, order}, std::move(match), admitted});
+    ++outstanding;
+}
+
+void SequenceCollection::settle(const ShotID& shot, const std::string& id,
+                                const Utils::MetaData* result, const std::string& error)
+{
+    std::shared_ptr<CollectionSignal> signal;
+    {
+        std::lock_guard lock(mutex);
+        auto row = entries.find(shot);
+        if (row == entries.end() || !row->second.contains(id)) return;
+        auto& slot = row->second.at(id);
+        if (!slot.match.status.empty()) return;
+        Payload cost;
+        cost.add(error.size());
+        try {
+            if (result) cost.inspect(result->getMetaData(), true);
+        } catch (const std::exception&) {
+            cost.bytes = std::numeric_limits<uint64_t>::max();
+        }
+        auto guard = inputs.lock();
+        slot.match.status = "failed";
+        if (!guard || !guard->reserveCollection(cost.bytes)) {
+            slot.match.error = "Collection result resource limit";
+        } else {
+            bytes += cost.bytes;
+            if (result) {
+                try {
+                    slot.match.result = copySequenceMetadata(*result);
+                    slot.match.status = "ok";
+                } catch (const std::invalid_argument&) {
+                    slot.match.error = "Collection result requires local data";
+                }
+            } else slot.match.error = error;
+        }
+        slot.settled = Clock::now();
+        if (--outstanding == 0) signal = listener.lock();
+    }
+    if (signal) signal->notify();
+}
+
+size_t SequenceCollection::pending(const std::shared_ptr<CollectionSignal>& signal)
+{
+    std::lock_guard lock(mutex);
+    listener = signal;
+    return exceeded ? 0 : outstanding;
+}
+
+std::vector<SequenceRow> SequenceCollection::rows(const SequenceResult& snapshot,
+                                                   Clock::time_point cutoff) const
+{
+    std::lock_guard lock(mutex);
+    if (exceeded && *exceeded <= cutoff) throw std::runtime_error("Collection options resource limit");
+    std::vector<SequenceRow> rows;
+    for (const auto& [index, outcome] : snapshot.outcomes) {
+        SequenceRow row{index, {}, outcome};
+        if (auto shot = snapshot.shots.find(index); shot != snapshot.shots.end()) {
+            row.shotID = shot->second;
+            auto entry = entries.find(shot->second);
+            if (entry != entries.end()) {
+                std::vector<const Slot*> ordered;
+                for (const auto& [id, slot] : entry->second)
+                    if (slot.admitted <= cutoff) ordered.push_back(&slot);
+                if (auto history = retired.find(shot->second); history != retired.end()) {
+                    for (const auto& [end, slot] : history->second)
+                        if (slot.admitted <= cutoff && cutoff < end) ordered.push_back(&slot);
+                }
+                std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) {
+                    return a->order < b->order;
+                });
+                for (auto slot : ordered) {
+                    auto& match = row.matches.emplace_back(slot->match);
+                    match.options = copySequenceMetadata(match.options);
+                    if (slot->settled > cutoff || match.status.empty()) {
+                        match.status = "timeout";
+                        match.result.reset();
+                        match.error = "Collection deadline elapsed";
+                    } else if (match.result) {
+                        match.result = copySequenceMetadata(*match.result);
+                    }
+                }
+            }
+        }
+        if (row.matches.empty())
+            row.reason = outcome.execution == SequenceExecution::Completed ? "missing" : "skipped";
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+bool SequenceInputs::reserveCollection(uint64_t bytes)
+{
+    std::lock_guard lock(registry->mutex);
+    auto& run = registry->runs.at(id);
+    if (bytes > registry->maxBytes - registry->retained) {
+        ++registry->rejected;
+        return false;
+    }
+    registry->retained += bytes;
+    run.bytes += bytes;
+    return true;
 }
 
 void SequenceRetention::release(const SequenceID& id)

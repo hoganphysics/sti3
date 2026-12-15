@@ -1,6 +1,7 @@
 #ifndef STI_DEVICE_LOCALPOSTPROCESSINGMANAGER_H
 #define STI_DEVICE_LOCALPOSTPROCESSINGMANAGER_H
 
+#include "SequenceCollection.h"
 #include <sti/device/PostProcessingManager.h>
 #include <sti/device/PostProcessingControl.h>
 #include <sti/device/DeviceID.h>
@@ -14,6 +15,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -42,6 +44,7 @@ struct PostProcessWorkItem
     STI::Device::DeviceID shotOwnerID;
     STI::Utils::MetaData options;
     STI::Engine::PostProcessIdentity identity;
+    std::shared_ptr<const Engine::AnalysisValue::Map> typedOptions;
 };
 
 
@@ -66,6 +69,13 @@ public:
                                                         PostProcessingFunction function,
                                                         const std::string& description = "");
 
+    // The local Python bridge also needs the container types lost in MetaData.
+    using TypedFunction = std::function<Utils::MetaData(
+        const std::shared_ptr<Engine::ShotResult>&, const Utils::MetaData&,
+        const Engine::AnalysisValue::Map*)>;
+    PostProcessingTargetBuilder addTypedTarget(const std::string& name,
+        TypedFunction function, const std::string& description);
+
     std::vector<PostProcessingTargetInfo> getPostProcessingTargets() const override;
 
     PostProcessingTargetBuilder addPostProcessingSequenceTarget(const std::string& name,
@@ -75,6 +85,9 @@ public:
                          const DeviceID& owner, const STI::Engine::SequenceInvocation& invocation);
     std::shared_ptr<const SequencePostProcessingCompleteMessage> sequenceOutcome(
         const STI::Engine::SequenceID& id, const std::string& requestId) const;
+
+    static Engine::PostProcessRequest routedRequest(const Engine::PostProcessRequest& request,
+                                                    const Engine::PostProcessIdentity& identity);
 
     bool requestPostProcessing(const std::string& name,
                                const STI::Engine::ShotID& shotID,
@@ -89,7 +102,9 @@ public:
     // destination admission to this worker, never to a waiting play thread.
     using Admission = STI::Engine::PostProcessAdmission;
     using Delivery = std::function<Admission(const STI::Engine::PostProcessIdentity&)>;
-    Admission forward(PostProcessWorkItem item, Delivery deliver);
+    Admission admit(PostProcessWorkItem item, Engine::PostProcessRequest* request);
+    Admission forward(PostProcessWorkItem item, Delivery deliver,
+                      Engine::PostProcessRequest* request = nullptr);
     std::optional<Admission> forwardedAdmission(const STI::Engine::ShotID& shotID,
                                                 const std::string& requestId) const;
     std::shared_ptr<const PostProcessingCompleteMessage> outcome(
@@ -97,6 +112,8 @@ public:
 
     void configure(std::size_t capacity, unsigned fetchTimeoutMs, unsigned fitTimeoutMs) override;
     PostProcessingState state() const override;
+    std::vector<PendingCollection> pendingCollections() const override;
+    bool cancelCollection(const Engine::SequenceID& id, const std::string& requestId) override;
     bool cancel(std::uint64_t run) override;
     void stop() override;
 
@@ -119,7 +136,6 @@ private:
     Clock::time_point started, deadline;
     bool canceled = false;
     bool reportingStall = false;
-    bool activeOutsideWindow = false;
     std::size_t outstandingRoutes = 0;
 
     //One registered target: its callback plus the discovery info (name, description,
@@ -127,11 +143,11 @@ private:
     //into `info` stays valid across later registrations.
     struct TargetEntry
     {
-        std::shared_ptr<const PostProcessingFunction> function;
+        std::shared_ptr<const TypedFunction> function;
         PostProcessingTargetInfo info;
     };
 
-    std::shared_ptr<const PostProcessingFunction> getTarget(const std::string& name) const;
+    std::shared_ptr<const TypedFunction> getTarget(const std::string& name) const;
 
     //Resolve the owning device's PersistenceManager (self, or a partner reference
     //in the collection). Returns false if the owner is unreachable.
@@ -154,18 +170,30 @@ private:
     bool stopped = false;
     const std::string issuer;
     std::uint64_t nextNumber = 0;
-    // Called under registryMutex. Never replace an explicit retry ID.
+    bool prepare(PostProcessWorkItem& item, bool route, Engine::PostProcessRequest* request);
+    // Called under history->mutex. Never replace an explicit retry ID.
     bool reserve(PostProcessWorkItem& item, const char* prefix);
     std::once_flag closeOnce, joinOnce;
     using Invocation = std::pair<STI::Engine::ShotID, std::string>;
     struct Record
     {
+        std::shared_ptr<Engine::LocalPostProcessDelivery> delivery;
+        bool route = false;
+        bool runningAfterTimeout = false;
+        bool expired = false;
         std::optional<Admission> forwarded;
         std::shared_ptr<const PostProcessingCompleteMessage> outcome;
     };
-    std::map<Invocation, Record> records;
-    std::deque<Invocation> completed;
-    void remember(const Invocation& key);
+    // A partner can settle after the routing manager has shut down.
+    // Partner notifications hold only a weak reference to this history.
+    struct History {
+        std::mutex mutex;
+        std::map<Invocation, Record> records;
+        std::deque<Invocation> completed;
+        void remember(const Invocation& key, bool running = false);
+        void retire(const Invocation& key);
+    };
+    const std::shared_ptr<History> history = std::make_shared<History>();
 
     virtual std::thread launchRoutingWorker(std::function<void()> run)
     {
@@ -189,6 +217,16 @@ private:
     std::map<std::string, SequenceTarget> sequenceTargets;
     using FinalKey = std::pair<STI::Engine::SequenceID, std::string>;
     std::map<FinalKey, std::shared_ptr<const SequencePostProcessingCompleteMessage>> finalRecords;
+    struct Wait {
+        std::shared_ptr<Engine::SequenceCollection> collection;
+        Clock::time_point cutoff;
+        std::shared_ptr<SequencePostProcessingCompleteMessage> message;
+        Route finish;
+    };
+    std::map<FinalKey, Wait> waiting;
+    std::shared_ptr<Engine::CollectionSignal> signal = std::make_shared<Engine::CollectionSignal>();
+    std::thread coordinator;
+    void coordinate();
     std::deque<FinalKey> finalHistory;
     void publishSequence(const std::shared_ptr<SequencePostProcessingCompleteMessage>& message);
 

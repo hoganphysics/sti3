@@ -1,6 +1,8 @@
 #ifndef STI_PYTHON_SEQUENCEANALYSISPY_H
 #define STI_PYTHON_SEQUENCEANALYSISPY_H
 
+#include "MixedValuePy.h"
+#include <sti/utils/MetaData.h>
 #include <sti/engine/SequenceAnalysis.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -11,7 +13,7 @@ namespace STI::Python
 namespace py = pybind11;
 using STI::Engine::AnalysisValue;
 
-inline AnalysisValue analysisValue(py::handle object, unsigned depth = 0)
+inline AnalysisValue analysisValue(py::handle object, unsigned depth = 0, bool shot = false)
 {
     if (depth > 64) throw py::value_error("Sequence options nested too deeply");
     if (object.is_none()) return {};
@@ -27,16 +29,31 @@ inline AnalysisValue analysisValue(py::handle object, unsigned depth = 0)
         AnalysisValue::Map map;
         for (auto [key, value] : py::reinterpret_borrow<py::dict>(object)) {
             if (!py::isinstance<py::str>(key)) throw py::type_error("Expected string option key");
-            map.emplace(key.cast<std::string>(), analysisValue(value, depth + 1));
+            map.emplace(key.cast<std::string>(), analysisValue(value, depth + 1, shot));
         }
         return {std::move(map)};
     }
-    if (py::isinstance<py::list>(object)) {
+    if (py::isinstance<py::list>(object) || (shot && py::isinstance<py::tuple>(object))) {
         AnalysisValue::List list;
-        for (auto item : object) list.push_back(analysisValue(item, depth + 1));
+        for (auto item : object) list.push_back(analysisValue(item, depth + 1, shot));
         return {std::move(list)};
     }
     throw py::type_error("Unsupported sequence option");
+}
+
+inline std::shared_ptr<const AnalysisValue::Map> shotOptions(py::handle options)
+{
+    if (!py::isinstance<py::dict>(options)) return {};
+    auto typed = std::make_shared<AnalysisValue::Map>();
+    for (auto [key, value] : py::reinterpret_borrow<py::dict>(options)) {
+        if (!py::isinstance<py::str>(key)) continue;
+        try {
+            typed->emplace(key.cast<std::string>(), analysisValue(value, 1, true));
+        } catch (const py::builtin_exception&) {
+            // Keep the legacy MixedValue encoding for this field alone.
+        }
+    }
+    return typed;
 }
 
 inline py::object pythonValue(const AnalysisValue& option)
@@ -58,11 +75,43 @@ inline py::object pythonValue(const AnalysisValue& option)
     }, option.value);
 }
 
+inline py::object collectedValue(const STI::Utils::MixedValue& value)
+{
+    if (value.getType() != STI::Utils::MixedValueType::Vector)
+        return STI::Python::MixedValuePy::convertValue(value);
+    py::list items;
+    for (const auto& item : value.getVector()) items.append(collectedValue(item));
+    return items;
+}
+
+inline py::dict collectedData(const STI::Utils::MetaData& data)
+{
+    py::dict result;
+    for (const auto& key : data.keys())
+        result[py::str(key)] = collectedValue(data.getMetaData(key));
+    return result;
+}
+
+// Reconstruct a fresh dictionary for each reader, retaining legacy fields
+// that have no AnalysisValue representation.
+inline py::dict pythonShotOptions(const STI::Utils::MetaData& data, const AnalysisValue::Map* typed)
+{
+    auto options = collectedData(data);
+    if (typed)
+        for (const auto& [key, value] : *typed)
+            options[py::str(key)] = pythonValue(value);
+    return options;
+}
+
 template<class T>
 void declareSequenceAnalysis(T& self, const STI::Engine::PostProcessTarget& target,
-                             py::object options, std::optional<std::string> key)
+                             py::object options, std::optional<std::string> key,
+                             std::optional<STI::Engine::PostProcessTarget> collect,
+                             std::optional<double> wait)
 {
-    STI::Engine::SequenceAnalysis request{target, {}, key};
+    if (wait && (!std::isfinite(*wait) || *wait < 0))
+        throw py::value_error("wait must be finite and nonnegative");
+    STI::Engine::SequenceAnalysis request{target, {}, key, collect, wait};
     if (!options.is_none()) {
         if (!py::isinstance<py::dict>(options)) throw py::type_error("Expected a dictionary of options");
         request.options = std::get<AnalysisValue::Map>(analysisValue(options).value);

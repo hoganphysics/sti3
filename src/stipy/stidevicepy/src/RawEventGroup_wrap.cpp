@@ -160,7 +160,8 @@ void init_RawEventGroup(py::module& m)
             }, py::arg("target"), py::arg("time"), py::arg("value"), py::arg("stackTrace"))
 
         .def("postProcessSequence", &STI::Python::declareSequenceAnalysis<RawEventGroup>,
-             py::arg("target"), py::arg("options") = py::none(), py::kw_only(), py::arg("key") = py::none())
+             py::arg("target"), py::arg("options") = py::none(), py::kw_only(), py::arg("key") = py::none(),
+             py::arg("collect") = py::none(), py::arg("wait") = py::none())
         .def("_addPostProcessRequest", //name overriden to 'postProcess' in python
             [](RawEventGroup& self, const STI::Engine::PostProcessTarget& target,
                 const py::dict& options, const StackTrace& stackTrace, const std::string& key) {
@@ -176,7 +177,7 @@ void init_RawEventGroup(py::module& m)
                                          static_cast<const STI::Utils::MixedValue&>(value));
                 }
 
-                self.addPostProcessRequest(target, metaData, stackTrace, key);
+                self.addPostProcessRequest(target, metaData, stackTrace, key, STI::Python::shotOptions(options));
             }, py::arg("target"), py::arg("options"), py::arg("stackTrace"), py::arg("key") = "")
 
         .def("bindvar", [](RawEventGroup& self, const std::string& fullVarName, 

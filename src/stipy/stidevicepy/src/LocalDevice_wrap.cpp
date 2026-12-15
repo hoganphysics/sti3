@@ -80,6 +80,11 @@ std::shared_ptr<STI::Device::PostProcessingControl> processing(LocalDevicePy& lo
 
 void init_LocalDevice(py::module& m)
 {
+    using Pending = STI::Device::PendingCollection;
+    py::class_<Pending>(m, "PendingCollection")
+        .def_readonly("seqid", &Pending::seqid)
+        .def_readonly("requestId", &Pending::requestId)
+        .def_readonly("pending", &Pending::pending);
     using State = STI::Device::PostProcessingState;
     py::class_<State>(m, "PostProcessingState")
         .def_readonly("capacity", &State::capacity)
@@ -172,6 +177,13 @@ void init_LocalDevice(py::module& m)
             processing(self)->configure(capacity, fetch, fit);
         }, py::arg("capacity"), py::arg("fetchTimeoutMs"), py::arg("fitTimeoutMs"))
         .def("postProcessingState", [](LocalDevicePy& self) { return processing(self)->state(); })
+        .def("pendingCollections", [](LocalDevicePy& self) {
+            return processing(self)->pendingCollections();
+        })
+        .def("cancelCollection", [](LocalDevicePy& self, const STI::Engine::SequenceID& seqid,
+                                     const std::string& requestId) {
+            return processing(self)->cancelCollection(seqid, requestId);
+        }, py::arg("seqid"), py::arg("requestId"))
         .def("cancelPostProcessing", [](LocalDevicePy& self, std::uint64_t run) {
             return processing(self)->cancel(run);
         }, py::arg("run"))
@@ -185,7 +197,7 @@ void init_LocalDevice(py::module& m)
                     const STI::Engine::AnalysisValue::Map& options) {
                 py::gil_scoped_acquire gil;
                 try {
-                    auto result = callback(snapshot, STI::Python::pythonValue({options}), py::none());
+                    auto result = callback(snapshot, STI::Python::pythonValue({options}), py::cast(snapshot->rows, py::return_value_policy::copy));
                     if (!py::isinstance<py::dict>(result))
                         throw std::invalid_argument("Sequence callback must return a dictionary");
                     STI::Utils::MetaData data;

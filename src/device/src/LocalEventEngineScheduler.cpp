@@ -1,3 +1,5 @@
+#include "SequenceCollection.h"
+#include "SequenceRetention.h"
 #include "LocalEventEngineScheduler.h"
 
 #include <sti/fwd/RawEvent_fwd.h>
@@ -696,11 +698,28 @@ std::vector<STI::Engine::PostProcessAdmission> LocalEventEngineScheduler::distri
     localDevice->getPostProcessingManager(manager);
 
     auto origin = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(manager);
+    std::shared_ptr<SequenceInputs> inputs;
+    if (jobOwnerID == localDeviceID && shotID.parseID.shotType == ShotType::SequenceEntry) {
+        std::lock_guard lock(jobMutex);
+        std::shared_ptr<SequenceJob> job;
+        if (getActiveSequenceJob(shotID.parseID.sequenceEntryID.seqID, job)) inputs = job->inputs;
+    }
     for (std::size_t i = 0; i < requests.size(); ++i) {
         auto request = requests[i];
         const auto target = request.target().device().deviceID();
+        // Resolve retries against the original invocation before registering
+        // any metadata, even when the caller supplies an explicit ID.
+        const bool registerAtOwner = inputs && origin;
+        if (inputs) {
+            auto ledger = inputs->collection(request.target());
+            if (!registerAtOwner) ledger->expect(shotID, request);
+            request.identity.collection = ledger;
+        }
         if (target == localDeviceID) {
-            if (manager) {
+            if (origin) {
+                results[i] = origin->admit({request.target().name(), shotID, jobOwnerID,
+                                            request.options(), request.identity}, &request);
+            } else if (manager) {
                 results[i] = manager->admit(request.target().name(), shotID, jobOwnerID,
                                             request.options(), request.identity);
             }
@@ -712,9 +731,9 @@ std::vector<STI::Engine::PostProcessAdmission> LocalEventEngineScheduler::distri
         DeviceID branch;
         STI::Device::LocalPostProcessingManager::Delivery deliver;
         if (tree && tree->getBranchToTarget(localDeviceID, target, branch)) {
-            deliver = [collection, branch, target, request, tree, shotID, jobOwnerID]
-                      (const PostProcessIdentity& identity) mutable {
-                request.identity = identity;
+            deliver = [collection, branch, target, source = request, tree, shotID, jobOwnerID]
+                      (const PostProcessIdentity& identity) {
+                auto request = STI::Device::LocalPostProcessingManager::routedRequest(source, identity);
                 std::shared_ptr<STI::Device::Device> device;
                 if (!collection || !collection->get(branch, device) || !device) return Admission::Unreachable;
                 if (branch == target) {
@@ -732,7 +751,8 @@ std::vector<STI::Engine::PostProcessAdmission> LocalEventEngineScheduler::distri
 
         if (jobOwnerID == localDeviceID && origin) {
             results[i] = origin->forward({request.target().name(), shotID, jobOwnerID,
-                                          request.options(), request.identity}, std::move(deliver));
+                                          request.options(), request.identity}, std::move(deliver),
+                                          &request);
         }
         else if (deliver) {
             try {
@@ -1590,6 +1610,7 @@ void LocalEventEngineScheduler::assignJobs()
                 jobLock.unlock();
                 if (update.terminalJob) markTerminal(*update.terminalJob, update.message->jobStatus);
                 if (update.finalized) dispatchAnalysis(*update.finalized);
+                if (update.inputs) update.inputs->sealCollections();
                 sendMessage(update.message);
             } // release the message and any evicted jobs before relocking
             jobLock.lock();

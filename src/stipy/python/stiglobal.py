@@ -112,9 +112,9 @@ def meas(channel, time, value=None, group="") :
 #def meas(channel, time, group="") :
 #    return _meas(channel, time, _makeStackTrace(), group)
 
-def postProcessSequence(target, options=None, *, key=None):
-    """Request one end-only callback for the enclosing sequence."""
-    return _group("").postProcessSequence(target, options, key=key)
+def postProcessSequence(target, options=None, *, key=None, collect=None, wait=None):
+    """Request one final callback, optionally collecting a local shot target."""
+    return _group("").postProcessSequence(target, options, key=key, collect=collect, wait=wait)
 
 
 def postProcess(target, options=None, *, key=None) :

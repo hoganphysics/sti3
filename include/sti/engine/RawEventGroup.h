@@ -106,7 +106,8 @@ public:
     void postProcessSequence(const SequenceAnalysis& request) { sequenceAnalysis.push_back(request); }
 
     void addPostProcessRequest(const PostProcessTarget& target, const STI::Utils::MetaData& options,
-                                const StackTrace& stackTrace, const std::string& key = "");
+                                const StackTrace& stackTrace, const std::string& key = "",
+                                std::shared_ptr<const AnalysisValue::Map> typedOptions = {});
     void addPostProcessRequest(const PostProcessRequest& request);   //add a fully-formed request (network deserialization)
     const std::vector<PostProcessRequest>& postProcessRequests() const;
 

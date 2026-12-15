@@ -2,10 +2,14 @@
 #define STI_ENGINE_POSTPROCESSIDENTITY_H
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace STI::Engine
 {
+
+class SequenceCollection;
+class LocalPostProcessDelivery;
 
 // Scoped by the actual ShotID. A key is a user label, never a deduplication key.
 struct PostProcessIdentity
@@ -13,6 +17,12 @@ struct PostProcessIdentity
     std::string requestId;
     std::uint32_t ordinal = 0;
     std::string key;
+    // Local handoffs only. A late worker must never pin a sealed sequence.
+    std::weak_ptr<SequenceCollection> collection;
+    // A collision on a freshly generated route is not a retry of that work.
+    bool freshRoute = false;
+    // Connect the two local retry records without retaining either manager.
+    std::weak_ptr<LocalPostProcessDelivery> delivery;
 };
 
 enum class PostProcessAdmission { Accepted, Duplicate, Rejected, Unreachable };

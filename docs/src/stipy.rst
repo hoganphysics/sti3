@@ -971,8 +971,8 @@ its own snapshot of the finalized ``SequenceResult``. Use ``seqid``, ``canceled`
 ``sequence.sequenceTable``, ``outcomes`` and ``shots``. Join by ``SequenceIndex``
 including the repeat. Canceled and partial runs may lack shot IDs. A shot ID
 alone does not guarantee readable files. Use ``sequence.loadShot(index)`` inside
-the callback to load a saved shot on demand. This local end-only API excludes
-per-shot result collection and remote requests.
+the callback to load a saved shot on demand. Remote sequence requests are
+unsupported.
 
 The owner keeps the inputs available while callbacks are queued or running.
 Each callback releases its reader on return or exception. Stopping the queue
@@ -1004,6 +1004,90 @@ automatic retries.
 
 Run ``python examples/python/postProcess/sequence.py`` to simulate three points
 locally. The example prints a single dictionary with ``points`` equal to three.
+
+Collecting local shot results
++++++++++++++++++++++++++++++
+
+Both request sites accept ``collect`` and ``wait``. Select one shot target on
+the same local analysis device as the final target. Collection never schedules
+shot work. Use a concrete device ID for the shot declaration. As in ordinary
+shot analysis, the parser warns and skips a name-only shot target.
+A different or unresolved collection device fails that sequence request
+and playback continues. Omitting ``collect`` passes ``rows=None`` without waiting.
+
+.. code-block:: py
+
+    atoms = postTarget(RawEventTargetDevice(device.getID()), "atoms")
+    curve = postTarget("Analysis", "curve")
+
+    # Inside the timing function
+    postProcess(atoms, {"roi": "upper"}, key="upper")
+    postProcess(atoms, {"roi": "lower"}, key="lower")
+    postProcessSequence(curve, collect=atoms)
+
+    # Or on the plan before submission
+    plan.postProcessSequence(curve, collect=atoms, wait=None)
+
+    def curve_callback(sequence, options, rows):
+        return {"counts": [[m.result["N"] for m in row.matches if m.status == "ok"]
+                           for row in rows]}
+
+Matching declarations merge across both sites. Collection source and wait
+participate in request equality. Even a declaration in the last accepted
+parse can collect earlier results. Three entries with the two calls above
+give six shot invocations and one final callback with three pairs.
+
+* Each row has a full ``index`` in repeat/index order, optional ``shotID``,
+  ``outcome`` (``execution``, ``save``, ``reason``, ``saveReason``) and
+  ``matches``. For empty matches, ``row.reason`` is ``"missing"`` for a
+  completed entry or ``"skipped"`` otherwise.
+* Each match has ``requestId`` scoped to its shot, optional ``key``, frozen
+  ``options``, ``status``, ``result`` and ``error``. Declaration order survives
+  out-of-order replies. Duplicate keys and identical unkeyed calls remain
+  distinct. Standard Python option types including nested lists and dictionaries
+  are preserved. Local Python shot callbacks receive a fresh dictionary from
+  the same snapshot, including empty containers, even for standalone shots.
+  A legacy field such as a tuple uses its usual conversion
+  (a list for a tuple) without changing neighboring fields.
+  A successful match has status ``"ok"`` and a dictionary.
+  A rejection or callback error gives ``"failed"`` and an explanation.
+  Outstanding work at the cutoff gives ``"timeout"``. Both have ``result=None``.
+  One failure leaves successful siblings usable.
+
+``wait=None`` waits for all matching invocations to settle. Zero takes a
+snapshot at finalization. A positive finite value sets the cutoff in seconds
+from finalization, including time spent queued. Each consumer sees one snapshot.
+Consumers with the same cutoff see the same matches and options even when a
+partner resolves a duplicate while a callback is queued. Local binary results
+are copied at completion, so a later callback can reuse its buffer.
+A late result still serves longer waits. Neither this timeout nor canceling a
+wait stops a running callback. The shot execution watchdog is independent.
+Pending waits occupy neither the shot worker nor the final worker.
+
+On the analysis device, ``device.pendingCollections()`` lists waiting consumers
+with ``seqid``, ``requestId`` and outstanding match count ``pending``.
+``device.cancelCollection(seqid, requestId)`` returns true if it canceled a
+pending wait, publishes a failed sequence completion and skips that callback.
+A ready or running callback cannot be canceled this way. Canceling playback
+itself still finalizes known requests with the available entries.
+
+The owner reserves collection data against the local sequence byte and run
+limits. Excess options fail collection and excess results fail the affected
+match. Use local values in options and results. Mutable images and external
+binary streams cannot be frozen. Read images via the saved shot instead.
+At seal only registered consumers keep their matching data. While
+queued or running, shot IDs paired with invocation IDs are protected against
+duplicate delivery. A retry keeps the original target, key and frozen options,
+even when routed through a local partner. Nested tuples in shot options
+appear as lists. The callback and collected match use the same admission
+snapshot, including local binary options. Each manager remembers the latest
+4,096 completed requests. For a local partner, this window starts when the
+analysis settles. A timed-out callback remains protected until it returns.
+An explicit retry after eviction can run again. It cannot replace
+an outcome already retained for collection. No automatic retries occur.
+
+Run ``python examples/python/postProcess/collection.py`` for a simulated
+three-point scan computing image means in two regions.
 
 Reading a local sequence on demand
 ++++++++++++++++++++++++++++++++++
@@ -1067,13 +1151,14 @@ transient files alive for already loaded shots, but new loads fail.
 Set ``sequenceMaxRuns`` (default 32) and ``sequenceMaxBytes`` (default
 1073741824, one GiB) in the device's ``PersistenceManager`` configuration
 before startup. The byte budget charges the shot object, measurement values,
-inline payloads and distinct backing file sizes per shot. This estimates
+inline payloads, distinct backing file sizes per shot and the collection
+slots with their option and result payloads. This estimates
 retained inputs. It excludes allocator overhead, auxiliary metadata, normal
 repository storage and memory allocated by analysis code. Allow headroom
 for these and for overlapping scans. Image pixels stay in their saved files.
 
 ``manager.sequenceRetentionUsage()`` reports ``pendingRuns``, ``retainedBytes``,
-``maxRuns``, ``maxBytes`` and cumulative ``rejectedRuns``. At either limit,
+``maxRuns``, ``maxBytes`` and cumulative ``rejectedRuns``. When inputs exceed a limit,
 ``inputError`` identifies the rejection, new reader registration fails and
 the scan continues saving. A reader registered before byte exhaustion should
 check the final error before analysis. Existing runs keep their reservations.

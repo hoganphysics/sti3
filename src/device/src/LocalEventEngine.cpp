@@ -628,6 +628,7 @@ void LocalEventEngine::resolvePostProcessRequests(const std::shared_ptr<RawEvent
 		if (resolvePostProcessDevice(request.target().device(), resolvedID)) {
 			STI::Engine::PostProcessTarget resolvedTarget(RawEventTargetDevice(resolvedID), request.target().name());
 			auto& resolved = resolvedPostProcessRequests.emplace_back(resolvedTarget, request.options(), request.trace());
+			resolved.typedOptions = request.typedOptions;
 			resolved.identity = {"post/" + std::to_string(position), position, request.identity.key};
 		}
 		else {

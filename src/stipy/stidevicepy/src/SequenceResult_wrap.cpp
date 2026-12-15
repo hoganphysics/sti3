@@ -1,3 +1,4 @@
+#include "SequenceAnalysisPy.h"
 #include <sti/engine/ShotResult.h>
 
 #include <sti/engine/SequenceResult.h>
@@ -43,6 +44,26 @@ void init_SequenceResult(py::module& m)
         .def_readonly("save", &SequenceOutcome::save)
         .def_readonly("reason", &SequenceOutcome::reason)
         .def_readonly("saveReason", &SequenceOutcome::saveReason);
+
+    py::class_<SequenceMatch>(m, "SequenceMatch")
+        .def_readonly("requestId", &SequenceMatch::requestId)
+        .def_readonly("key", &SequenceMatch::key)
+        .def_readonly("status", &SequenceMatch::status)
+        .def_readonly("error", &SequenceMatch::error)
+        .def_property_readonly("options", [](const SequenceMatch& match) -> py::object {
+            return STI::Python::pythonShotOptions(match.options, match.typedOptions.get());
+        })
+        .def_property_readonly("result", [](const SequenceMatch& match) -> py::object {
+            if (!match.result) return py::none();
+            return STI::Python::collectedData(*match.result);
+        });
+
+    py::class_<SequenceRow>(m, "SequenceRow")
+        .def_readonly("index", &SequenceRow::index)
+        .def_readonly("shotID", &SequenceRow::shotID)
+        .def_readonly("outcome", &SequenceRow::outcome)
+        .def_readonly("matches", &SequenceRow::matches)
+        .def_readonly("reason", &SequenceRow::reason);
 
     py::class_<SequenceReader>(m, "SequenceReader")
         .def("close", &SequenceReader::close)

@@ -122,6 +122,7 @@ bool SequenceJob::finalize()
 {
     if (!sequenceResult || sequenceResult->finalized ||
         sequence->type != SequenceType::Closed || !allShotsDone()) return false;
+    sequenceResult->finalizedAt = std::chrono::steady_clock::now();
     sequenceResult->finalized = true;
     submissionsClosed = true;
     jobStatus = sequenceResult->canceled ? EngineJobStatus::Canceled : EngineJobStatus::Completed;

@@ -8,6 +8,8 @@
 
 
 #include <sti/engine/ShotID.h>
+#include <sti/utils/MetaData.h>
+#include <chrono>
 #include <memory>
 #include <map>
 #include <stdexcept>
@@ -29,6 +31,26 @@ struct SequenceOutcome
     std::string saveReason;
 };
 
+
+struct SequenceMatch
+{
+    std::string requestId;
+    std::optional<std::string> key;
+    std::shared_ptr<const AnalysisValue::Map> typedOptions;
+    STI::Utils::MetaData options;
+    std::string status;
+    std::optional<STI::Utils::MetaData> result;
+    std::string error;
+};
+
+struct SequenceRow
+{
+    SequenceIndex index;
+    std::optional<ShotID> shotID;
+    SequenceOutcome outcome;
+    std::vector<SequenceMatch> matches;
+    std::string reason;
+};
 
 class SequenceInputs;
 class SequenceRetention;
@@ -59,6 +81,9 @@ public:
 
     // Local owner metadata. Legacy XML and remote results may lack these fields.
     std::map<SequenceIndex, SequenceOutcome> outcomes;
+    // Only the private final callback copy gets collected rows.
+    std::optional<std::vector<SequenceRow>> rows;
+    std::chrono::steady_clock::time_point finalizedAt;
     bool finalized = false;
     bool canceled = false;
 

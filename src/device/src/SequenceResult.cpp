@@ -83,6 +83,13 @@ void detachValue(STI::Utils::MixedValue& value)
 }
 }
 
+STI::Utils::MetaData STI::Engine::copySequenceMetadata(const Utils::MetaData& data)
+{
+    auto value = data.getMetaData();
+    detachValue(value);
+    return Utils::MetaData(value);
+}
+
 std::set<STI::Engine::ParsedVar> STI::Engine::copySequenceOverrides(const std::set<ParsedVar>& overrides)
 {
     std::set<ParsedVar> result;

@@ -1,4 +1,4 @@
-"""Local end-only sequence processing. No name service or hardware required."""
+"""Local sequence processing. No name service or hardware required."""
 
 from pathlib import Path
 from queue import Queue
@@ -114,3 +114,195 @@ def test_sequence_analysis_result_conversion_is_atomic(stipy_modules, tmp_path, 
     assert last.results == outputs["last"]
     assert last.results["values"][1] is True
     assert type(last.results["values"][5][0]) is int
+
+
+def test_collection_example(stipy_modules, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = Path(__file__).resolve().parents[3] / "examples/python/postProcess"
+    monkeypatch.syspath_prepend(str(folder))
+    runpy.run_path(str(folder / "collection.py"), run_name="__main__")
+
+
+def test_standalone_shot_uses_same_typed_options(stipy_modules, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sti, _ = stipy_modules
+    example = Path(__file__).resolve().parents[3] / "examples/python/postProcess/sequence.py"
+    simulation = runpy.run_path(str(example))
+    wait_for = simulation["wait_for"]
+    device = simulation["Simulation"]("Analysis", "localhost", 0, "root")
+    device.addOutputChannel(0, sti.MixedValueType.Double, "simulated")
+    channel = sti.RawEventTarget(device.getID(), 0)
+    source = sti.postTarget(sti.RawEventTargetDevice(device.getID()), "mean")
+    received = Queue()
+
+    def analyze(shot, options):
+        received.put(options)
+        return {}
+
+    def timing():
+        sti.event(channel, 10_000_000, 1.0)
+        sti.postProcess(source, {"config": {"scale": 3}, "empty": []})
+
+    device.addPostProcessingTarget("mean", analyze)
+    shot = sti.makeshot(timing)
+    scheduler = device.getEngineScheduler()
+    parsed = scheduler.parse(sti.LocalShot(shot.shotconfig(), shot.rootgroup()))
+    wait_for(scheduler, parsed.pid)
+    wait_for(scheduler, scheduler.play(parsed.pid, shot.shotconfig().jobSourceID).sid)
+    assert received.get(timeout=5) == {"config": {"scale": 3}, "empty": []}
+
+
+def test_collection_independent_waits_and_late_declarations(stipy_modules, tmp_path, monkeypatch):
+    from threading import Event
+
+    monkeypatch.chdir(tmp_path)
+    sti, _ = stipy_modules
+    example = Path(__file__).resolve().parents[3] / "examples/python/postProcess/sequence.py"
+    simulation = runpy.run_path(str(example))
+    wait_for = simulation["wait_for"]
+    device = simulation["Simulation"]("Analysis", "localhost", 0, "root")
+    device.addOutputChannel(0, sti.MixedValueType.Double, "simulated")
+    channel = sti.RawEventTarget(device.getID(), 0)
+    scheduler = device.getEngineScheduler()
+    source = sti.postTarget(sti.RawEventTargetDevice(device.getID()), "mean")
+    final = sti.postTarget("Analysis", "summary")
+    completed = Queue()
+    release = Event()
+    seen = {}
+    shots = []
+    received = []
+    device.getMessageReceiver().addListener(
+        sti.DeviceMessageType.SequencePostProcessingComplete, device.getID(), "results", completed.put
+    )
+
+    def analyze(shot, options):
+        shots.append(shot.sid)
+        received.append(options)
+        assert release.wait(10)
+        return {"value": len(shots)}
+
+    def summarize(sequence, options, rows):
+        name = options["name"]
+        assert name not in seen
+        seen[name] = rows
+        return {"name": name}
+
+    device.addPostProcessingTarget("mean", analyze)
+    device.addPostProcessingSequenceTarget("summary", summarize)
+
+    def timing():
+        sti.event(channel, 10_000_000, 1.0)
+
+    def run(points, requests):
+        plan = sti.makesequence(timing, [{} for _ in range(points)])
+        for name, target, wait in requests:
+            plan.postProcessSequence(final, {"name": name}, collect=target, wait=wait, key=name)
+        owner = plan.shotConfig.jobSourceID
+        run = scheduler.addSequence(plan, owner)
+        for index, entry in plan.sequenceTable.items():
+            options = {"typed": [True, 1, 1.0, [], {}], "config": {"scale": 3, "legacy": (1, [2, (3,)])},
+                       "empty": [], "legacy": (1, 2), "fallback": sti.MixedValue(7)}
+
+            def declare():
+                timing()
+                if index.index == 0:
+                    for _ in range(2):
+                        sti.postProcess(source, options, key="pair")
+
+            shot = sti.makeshot(declare, entry.overwritten, sti.ShotType.SequenceEntry)
+            if index.index == 0:
+                for _ in range(2):
+                    shot.postProcess(source, options)
+                options["typed"].clear()
+            else:
+                shot.rootgroup().postProcessSequence(final, {"name": "late"}, collect=source)
+            local = sti.LocalShot(shot.shotconfig(), shot.rootgroup())
+            parsed = scheduler.parse(local, sti.SequenceEntryID(run.seqid, index))
+            wait_for(scheduler, parsed.pid)
+            wait_for(scheduler, scheduler.play(parsed.pid, owner).sid)
+        return run.seqid
+
+    try:
+        seqid = run(2, [("cancel", source, None), ("now", source, 0),
+                        ("short", source, 0.1), ("long", source, 8),
+                        ("wrong", sti.postTarget("Elsewhere", "mean"), None)])
+        messages = [completed.get(timeout=5) for _ in range(3)]
+        assert {m.key for m in messages} == {"now", "short", "wrong"}
+        assert "same local device" in next(m for m in messages if m.key == "wrong").errorMessage
+        for name in ("now", "short"):
+            assert [m.status for m in seen[name][0].matches] == ["timeout"] * 4
+            assert seen[name][1].reason == "missing"
+        pending = device.pendingCollections()
+        assert len(pending) == 3
+        assert all(p.pending == 4 and p.seqid == seqid for p in pending)
+        assert device.cancelCollection(seqid, "sequence-1")
+        assert not device.cancelCollection(seqid, "sequence-1")
+        canceled = completed.get(timeout=5)
+        assert canceled.key == "cancel" and canceled.status == sti.PostProcessingStatus.Failed
+        assert canceled.errorMessage == "Sequence collection canceled"
+        later = run(0, [("later", source, None)])
+        assert completed.get(timeout=5).seqid == later
+        assert seen["later"] == []
+    finally:
+        release.set()
+
+    messages = [completed.get(timeout=5) for _ in range(2)]
+    assert {m.results["name"] for m in messages} == {"long", "late"}
+    assert len(shots) == 4 and device.pendingCollections() == []
+    for name in ("long", "late"):
+        first, second = seen[name]
+        assert first.shotID == shots[0] and first.outcome.save == sti.SequenceSave.Saved
+        assert [m.key for m in first.matches] == ["pair", "pair", None, None]
+        assert [m.result["value"] for m in first.matches] == [1, 2, 3, 4]
+        assert len({m.requestId for m in first.matches}) == 4
+        assert [type(x) for x in first.matches[0].options["typed"]] == [bool, int, float, list, dict]
+        assert received == [match.options for match in first.matches]
+        for actual, match in zip(received, first.matches):
+            assert [type(x) for x in actual["typed"]] == [bool, int, float, list, dict]
+            assert match.options["fallback"] == 7
+            assert match.options["config"] == {"scale": 3, "legacy": [1, [2, [3]]]}
+            assert match.options["empty"] == []
+            assert match.options["legacy"] == [1, 2]
+        assert second.reason == "missing" and second.matches == []
+    assert all(m.status == "timeout" for m in seen["now"][0].matches)
+    assert completed.empty()
+    usage = device.getPersistenceManager().sequenceRetentionUsage()
+    assert usage["pendingRuns"] == usage["retainedBytes"] == 0
+
+
+def test_collection_canceled_entries_without_shots(stipy_modules, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sti, _ = stipy_modules
+    device = sti.LocalDevice("Analysis", "localhost", 0, "root")
+    scheduler = device.getEngineScheduler()
+    completed = Queue()
+    device.getMessageReceiver().addListener(
+        sti.DeviceMessageType.SequencePostProcessingComplete, device.getID(), "results", completed.put
+    )
+    seen = []
+
+    def summarize(sequence, options, rows):
+        seen.append((sequence.canceled, rows))
+        return {}
+
+    device.addPostProcessingSequenceTarget("summary", summarize)
+    plan = sti.makesequence(lambda: None, [{}, {}])
+    plan.postProcessSequence(sti.postTarget("Analysis", "summary"),
+                             collect=sti.postTarget("Analysis", "mean"))
+    run = scheduler.addSequence(plan, plan.shotConfig.jobSourceID)
+    scheduler.cancelSequence(run.seqid)
+    assert completed.get(timeout=5).status == sti.PostProcessingStatus.Success
+    (canceled, rows), = seen
+    assert canceled and len(rows) == 2
+    for row in rows:
+        assert row.outcome.execution == sti.SequenceExecution.Canceled
+        assert row.shotID is None and not row.matches and row.reason == "skipped"
+
+
+@pytest.mark.parametrize("wait", [-1, float("inf"), float("nan")])
+def test_collection_invalid_wait(stipy_modules, wait):
+    sti, _ = stipy_modules
+    plan = sti.makesequence(lambda: None, [])
+    with pytest.raises(ValueError, match="wait"):
+        plan.postProcessSequence(sti.postTarget("Analysis", "summary"),
+                                 collect=sti.postTarget("Analysis", "mean"), wait=wait)

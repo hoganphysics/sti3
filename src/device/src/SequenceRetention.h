@@ -7,6 +7,7 @@
 
 namespace STI::Engine {
 
+class SequenceCollection;
 class SequenceRetention;
 class ShotRepository;
 
@@ -30,15 +31,21 @@ struct SequenceAccess {
 
 // Only the scheduler, registered consumers and in-flight loads own this handle.
 // Keeping a copy of the final metadata alone never extends the reservation.
-class SequenceInputs {
+class SequenceInputs : public std::enable_shared_from_this<SequenceInputs> {
 public:
     SequenceInputs(std::shared_ptr<SequenceRetention> registry, const SequenceID& id)
         : registry(std::move(registry)), id(id) {}
+    std::shared_ptr<SequenceCollection> collection(const PostProcessTarget& target);
+    void sealCollections();
+    void releaseCollection(uint64_t bytes);
+    bool reserveCollection(uint64_t bytes);
     ~SequenceInputs();
     SequenceInputs(const SequenceInputs&) = delete;
     SequenceInputs& operator=(const SequenceInputs&) = delete;
 
 private:
+    std::mutex collectionMutex;
+    std::map<PostProcessTarget, std::shared_ptr<SequenceCollection>> collections;
     friend class SequenceResult;
     std::shared_ptr<SequenceRetention> registry;
     SequenceID id;

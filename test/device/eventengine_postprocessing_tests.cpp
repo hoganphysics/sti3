@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <sti/LocalDevice.h>
 #include <sti/device/DeviceCollection.h>
@@ -840,4 +841,286 @@ TEST_CASE("Standalone playback ignores sequence declarations and final analysis 
     release->set_value();
     REQUIRE(status == std::future_status::ready);
     CHECK(ready.get() == id);
+}
+
+TEST_CASE("Local partner collects a successful result beside a failed invocation",
+          "[eventengine][postprocessing][collection]")
+{
+    using namespace std::chrono_literals;
+    using namespace STI::Engine;
+    auto owner = std::make_shared<PlayingDevice>("Owner", 56, "root");
+    auto analysis = std::make_shared<PlayingDevice>("Analysis", 57, owner->getID().getID());
+    analysis->addPartner(owner->getID());
+    auto distribution = distributeDevices({owner, analysis});
+    auto scheduler = schedulerFor(*owner);
+    analysis->addPostProcessingTarget("mean", [](auto, const auto& options) {
+        if (options.contains("bad")) throw std::runtime_error("bad image");
+        MetaData results;
+        results.addMetaData("mean", 5.0);
+        return results;
+    });
+    auto complete = std::make_shared<std::promise<std::shared_ptr<SequenceResult>>>();
+    auto ready = complete->get_future();
+    analysis->addPostProcessingSequenceTarget("summary", [complete](auto result, const auto&) {
+        complete->set_value(result);
+        return MetaData{};
+    });
+    PostProcessTarget target(RawEventTargetDevice(analysis->getID()), "mean");
+    auto shot = makeShot(*scheduler, owner->getID(), &target);
+    std::shared_ptr<RawEventGroup> group;
+    shot->getRootEventGroup(group);
+    MetaData bad;
+    bad.addMetaData("bad", true);
+    group->addPostProcessRequest(target, bad, StackTrace());
+    group->postProcessSequence({PostProcessTarget("Analysis", "summary"), {}, {}, target});
+    auto plan = std::make_shared<Sequence>(SequenceType::Closed);
+    SequenceIndex index(0, 0);
+    plan->addEntry(index, {});
+    auto source = shot->getShotConfig().jobSourceID;
+    auto id = scheduler->addSequence(plan, source).seqid;
+    auto parse = scheduler->parse(shot, SequenceEntryID(id, index));
+    REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Completed);
+    auto play = scheduler->play(parse.pid, source);
+    REQUIRE(waitForShotTerminal(*scheduler, play.sid) == EngineJobStatus::Completed);
+    REQUIRE(ready.wait_for(3s) == std::future_status::ready);
+    auto result = ready.get();
+    REQUIRE(result->rows);
+    REQUIRE(result->rows->size() == 1);
+    const auto& row = result->rows->front();
+    CHECK(row.shotID == play.sid);
+    REQUIRE(row.matches.size() == 2);
+    REQUIRE(row.matches[0].result);
+    CHECK(row.matches[0].result->getMetaData("mean").getDouble() == 5.0);
+    CHECK(row.matches[1].status == "failed");
+    CHECK(row.matches[1].error.find("bad image") != std::string::npos);
+}
+
+TEST_CASE("Collection settles generated IDs and retries through local and partner dispatch",
+          "[eventengine][postprocessing][collection][delivery]")
+{
+    using namespace std::chrono_literals;
+    using namespace STI::Engine;
+    auto owner = std::make_shared<PlayingDevice>("Owner", 56, "root");
+    const bool routed = GENERATE(false, true);
+    CAPTURE(routed);
+    auto partner = std::make_shared<PlayingDevice>("Partner", 57, owner->getID().getID());
+    partner->addPartner(owner->getID());
+    auto distribution = distributeDevices({owner, partner});
+    auto tree = std::make_shared<EventEngineDependencyTree>();
+    tree->addVertex(owner->getID());
+    REQUIRE(tree->addEdge(owner->getID(), partner->getID()));
+    auto analysis = routed ? partner : owner;
+    auto scheduler = schedulerFor(*owner);
+    auto complete = std::make_shared<std::promise<std::shared_ptr<SequenceResult>>>();
+    auto ready = complete->get_future();
+    analysis->addPostProcessingSequenceTarget("summary", [complete](auto result, const auto&) {
+        complete->set_value(result);
+        return MetaData{};
+    });
+    PostProcessTarget target(RawEventTargetDevice(analysis->getID()), "mean");
+    auto shot = makeShot(*scheduler, owner->getID(), nullptr);
+    auto plan = std::make_shared<Sequence>(SequenceType::Closed);
+    SequenceIndex index(0, 0);
+    plan->addEntry(index, {});
+    plan->addEntry(SequenceIndex(1, 0), {});
+    plan->postProcessSequence({PostProcessTarget(routed ? "Partner" : "Owner", "summary"), {}, {}, target});
+    auto source = shot->getShotConfig().jobSourceID;
+    auto id = scheduler->addSequence(plan, source).seqid;
+    auto parse = scheduler->parse(shot, SequenceEntryID(id, index));
+    REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Completed);
+    auto play = scheduler->play(parse.pid, source);
+    REQUIRE(waitForShotTerminal(*scheduler, play.sid) == EngineJobStatus::Completed);
+    std::shared_ptr<STI::Device::PostProcessingManager> base;
+    REQUIRE(analysis->getPostProcessingManager(base));
+    auto mgr = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(base);
+    REQUIRE(mgr);
+    using Admission = PostProcessAdmission;
+    PostProcessRequest request(target, {});
+    auto send = [&] {
+        return scheduler->distributePostProcessing({request}, tree, play.sid, owner->getID()).at(0);
+    };
+    size_t count = 1;
+    bool success = false;
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    SECTION("two generated IDs") {
+        count = 2;
+        REQUIRE(send() == (routed ? Admission::Accepted : Admission::Rejected));
+        REQUIRE(send() == (routed ? Admission::Accepted : Admission::Rejected));
+    }
+    SECTION("generated IDs retain declaration order across digit boundaries") {
+        count = 12;
+        for (size_t i = 0; i < count; ++i) {
+            request.identity.key = std::to_string(i);
+            REQUIRE(send() == (routed ? Admission::Accepted : Admission::Rejected));
+        }
+    }
+    SECTION("duplicate with settled outcome") {
+        request.identity.requestId = "manual";
+        REQUIRE(mgr->admit("mean", play.sid, owner->getID(), {}, request.identity) == Admission::Rejected);
+        REQUIRE(mgr->outcome(play.sid, "manual"));
+        REQUIRE(send() == (routed ? Admission::Accepted : Admission::Duplicate));
+        REQUIRE(send() == Admission::Duplicate);
+    }
+    SECTION("duplicate on a different target creates no match") {
+        count = 0;
+        request.identity.requestId = "manual";
+        REQUIRE(mgr->admit("different", play.sid, owner->getID(), {}, request.identity)
+                == Admission::Rejected);
+        REQUIRE(send() == (routed ? Admission::Accepted : Admission::Duplicate));
+        REQUIRE(send() == Admission::Duplicate);
+    }
+    SECTION("active and completed duplicates preserve the original key and options") {
+        const bool settled = GENERATE(false, true);
+        CAPTURE(settled);
+        success = true;
+        auto started = std::make_shared<std::promise<void>>();
+        auto release = std::make_shared<std::promise<void>>();
+        auto gate = release->get_future().share();
+        analysis->addPostProcessingTarget("mean", [calls, started, gate](auto, const auto&) {
+            if (++*calls == 1) started->set_value();
+            gate.wait_for(3s);
+            MetaData result;
+            result.addMetaData("mean", 7.0);
+            return result;
+        });
+        MetaData original, retry;
+        original.addMetaData("roi", std::string("upper"));
+        retry.addMetaData("roi", std::string("lower"));
+        REQUIRE(mgr->admit("mean", play.sid, owner->getID(), original, {"manual", 0, "upper"})
+                == Admission::Accepted);
+        REQUIRE(started->get_future().wait_for(2s) == std::future_status::ready);
+        if (settled) {
+            release->set_value();
+            for (int i = 0; i < 1000 && !mgr->outcome(play.sid, "manual"); ++i)
+                std::this_thread::sleep_for(1ms);
+            REQUIRE(mgr->outcome(play.sid, "manual"));
+        }
+        request = PostProcessRequest(target, retry);
+        request.identity = {"manual", 1, "lower"};
+        CHECK(send() == (routed ? Admission::Accepted : Admission::Duplicate));
+        CHECK(send() == Admission::Duplicate);
+        if (!settled) release->set_value();
+    }
+    SECTION("fresh explicit ID") {
+        request.identity.requestId = "manual";
+        REQUIRE(send() == (routed ? Admission::Accepted : Admission::Rejected));
+    }
+    scheduler->cancelSequence(id);
+    REQUIRE(ready.wait_for(3s) == std::future_status::ready);
+    auto view = ready.get();
+    REQUIRE(view->rows);
+    const auto& matches = view->rows->at(0).matches;
+    REQUIRE(matches.size() == count);
+    if (count == 2) CHECK(matches.front().requestId != matches.back().requestId);
+    if (count == 12)
+        for (size_t i = 0; i < count; ++i) CHECK(matches[i].key == std::to_string(i));
+    for (const auto& match : matches) {
+        CHECK_FALSE(match.requestId.empty());
+        CHECK(mgr->outcome(play.sid, match.requestId));
+        if (success) {
+            CHECK(*calls == 1);
+            CHECK(match.key == "upper");
+            CHECK(match.options.getMetaData("roi").getString() == "upper");
+            REQUIRE(match.result);
+            CHECK(match.result->getMetaData("mean").getDouble() == 7.0);
+        } else {
+            CHECK(match.status == "failed");
+            CHECK(match.error.find("unregistered") != std::string::npos);
+        }
+    }
+    CHECK(mgr->pendingCollections().empty());
+}
+
+TEST_CASE("Queued and running partner IDs age only after settlement",
+          "[postprocessing][collection][delivery]")
+{
+    using namespace std::chrono_literals;
+    using namespace STI::Engine;
+    using Admission = PostProcessAdmission;
+    auto owner = std::make_shared<PlayingDevice>("Owner", 56, "root");
+    auto partner = std::make_shared<PlayingDevice>("Partner", 57, owner->getID().getID());
+    partner->addPartner(owner->getID());
+    auto distribution = distributeDevices({owner, partner});
+    auto tree = std::make_shared<EventEngineDependencyTree>();
+    tree->addVertex(owner->getID());
+    REQUIRE(tree->addEdge(owner->getID(), partner->getID()));
+    auto scheduler = schedulerFor(*owner);
+    auto complete = std::make_shared<std::promise<std::shared_ptr<SequenceResult>>>();
+    auto ready = complete->get_future();
+    partner->addPostProcessingSequenceTarget("summary", [complete](auto result, const auto&) {
+        complete->set_value(result);
+        return MetaData{};
+    });
+    auto started = std::make_shared<std::promise<void>>();
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    partner->addPostProcessingTarget("mean", [started, gate, first = true](auto, const auto&) mutable {
+        if (first) started->set_value();
+        first = false;
+        gate.wait_for(8s);
+        MetaData result;
+        result.addMetaData("mean", 7.0);
+        return result;
+    });
+    PostProcessTarget target(RawEventTargetDevice(partner->getID()), "mean");
+    auto shot = makeShot(*scheduler, owner->getID(), nullptr);
+    auto plan = std::make_shared<Sequence>(SequenceType::Closed);
+    SequenceIndex index(0, 0);
+    plan->addEntry(index, {});
+    plan->addEntry(SequenceIndex(1, 0), {});
+    plan->postProcessSequence({PostProcessTarget("Partner", "summary"), {}, {}, target});
+    auto source = shot->getShotConfig().jobSourceID;
+    auto id = scheduler->addSequence(plan, source).seqid;
+    auto parse = scheduler->parse(shot, SequenceEntryID(id, index));
+    REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Completed);
+    auto play = scheduler->play(parse.pid, source);
+    REQUIRE(waitForShotTerminal(*scheduler, play.sid) == EngineJobStatus::Completed);
+    std::shared_ptr<STI::Device::PostProcessingManager> base;
+    REQUIRE(owner->getPostProcessingManager(base));
+    auto mgr = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(base);
+    REQUIRE(partner->getPostProcessingManager(base));
+    auto dest = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(base);
+
+    REQUIRE(mgr);
+    REQUIRE(dest);
+    PostProcessRequest running(target, {}), queued(target, {});
+    running.identity.requestId = "running";
+    queued.identity.requestId = "queued";
+    queued.identity.ordinal = 1;
+    auto send = [&](const auto& request, const auto& route) {
+        return scheduler->distributePostProcessing({request}, route, play.sid, owner->getID()).at(0);
+    };
+    REQUIRE(send(running, tree) == Admission::Accepted);
+    REQUIRE(started->get_future().wait_for(2s) == std::future_status::ready);
+    REQUIRE(send(queued, tree) == Admission::Accepted);
+    for (int i = 0; i < 2000 && mgr->state().outstandingRoutes; ++i)
+        std::this_thread::sleep_for(1ms);
+    REQUIRE(mgr->forwardedAdmission(play.sid, "queued") == Admission::Accepted);
+    auto reject = [&](int i) {
+        return mgr->admit("missing", play.sid, owner->getID(), {}, {std::to_string(i)});
+    };
+    for (int i = 0; i < 4096; ++i) REQUIRE(reject(i) == Admission::Rejected);
+    CHECK(send(running, nullptr) == Admission::Duplicate);
+    CHECK(send(queued, nullptr) == Admission::Duplicate);
+    scheduler->cancelSequence(id);
+    CHECK(ready.wait_for(100ms) == std::future_status::timeout);
+    release.set_value();
+    REQUIRE(ready.wait_for(2s) == std::future_status::ready);
+    auto result = ready.get();
+    REQUIRE(result->rows);
+    const auto& matches = result->rows->at(0).matches;
+    REQUIRE(matches.size() == 2);
+    for (const auto& match : matches) {
+        REQUIRE(match.status == "ok");
+        REQUIRE(match.result);
+        CHECK(match.result->getMetaData("mean").getDouble() == 7.0);
+    }
+
+    // The queued callback completed second. Only its ID remains in the
+    // owner's window after 4,095 more completions.
+    for (int i = 4096; i < 8191; ++i) REQUIRE(reject(i) == Admission::Rejected);
+    CHECK(send(queued, nullptr) == Admission::Duplicate);
+    CHECK(send(running, nullptr) == Admission::Unreachable);
+    CHECK(send(queued, nullptr) == Admission::Unreachable);
+    CHECK(mgr->state().records == 4096);
 }

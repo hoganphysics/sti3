@@ -6,6 +6,7 @@
 #include <sti/utils/MetaData.h>
 
 #include "StackTrace.h"
+#include "SequenceAnalysisPy.h"
 #include "MixedValuePy.h"
 
 #include <stdexcept>
@@ -178,7 +179,7 @@ void STIPyGlobal::postProcess(const STI::Engine::PostProcessTarget& target, cons
         }
     }
 
-    rootGroup->addPostProcessRequest(target, metaData, stackTrace, key);
+    rootGroup->addPostProcessRequest(target, metaData, stackTrace, key, STI::Python::shotOptions(options));
 }
 
 std::shared_ptr<STI::Engine::RawEventGroup> STIPyGlobal::group(const std::string& name)

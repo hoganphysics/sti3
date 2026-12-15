@@ -1,5 +1,7 @@
 #include "LocalPostProcessingManager.h"
 
+#include "SequenceRetention.h"
+#include "SequenceOverrides.h"
 #include <sti/device/Device.h>
 #include <sti/device/DeviceMessage.h>
 #include <sti/device/DeviceMessageDispatcher.h>
@@ -11,6 +13,7 @@
 
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
+#include <cmath>
 #include <exception>
 #include <stdexcept>
 
@@ -70,9 +73,18 @@ PostProcessingTargetBuilder LocalPostProcessingManager::addPostProcessingTarget(
                                                                                 PostProcessingFunction function,
                                                                                 const std::string& description)
 {
+    return addTypedTarget(name, [function = std::move(function)](
+        const std::shared_ptr<ShotResult>& shot, const MetaData& options, const STI::Engine::AnalysisValue::Map*) {
+        return function(shot, options);
+    }, description);
+}
+
+PostProcessingTargetBuilder LocalPostProcessingManager::addTypedTarget(
+    const std::string& name, TypedFunction function, const std::string& description)
+{
     // Both copying and destroying a Python capture can acquire the GIL.
     // Swap handles so a replaced callback is released after unlocking.
-    auto callback = std::make_shared<const PostProcessingFunction>(std::move(function));
+    auto callback = std::make_shared<const TypedFunction>(std::move(function));
     PostProcessingTargetInfo* info = nullptr;
     {
         std::unique_lock<std::mutex> lock(registryMutex);
@@ -106,7 +118,7 @@ std::vector<PostProcessingTargetInfo> LocalPostProcessingManager::getPostProcess
     return result;
 }
 
-std::shared_ptr<const PostProcessingFunction> LocalPostProcessingManager::getTarget(const std::string& name) const
+std::shared_ptr<const LocalPostProcessingManager::TypedFunction> LocalPostProcessingManager::getTarget(const std::string& name) const
 {
     std::lock_guard lock(registryMutex);
     auto it = targets.find(name);
@@ -125,13 +137,18 @@ PostProcessAdmission LocalPostProcessingManager::admit(const std::string& name,
     const ShotID& shotID, const DeviceID& owner, const MetaData& options,
     const PostProcessIdentity& identity)
 {
-    PostProcessWorkItem item{name, shotID, owner, options, identity};
+    return admit({name, shotID, owner, options, identity}, nullptr);
+}
+
+PostProcessAdmission LocalPostProcessingManager::admit(PostProcessWorkItem item,
+    STI::Engine::PostProcessRequest* request)
+{
+    if (!prepare(item, false, request)) return Admission::Duplicate;
     std::string error;
     {
         std::lock_guard lock(registryMutex);
-        if (!reserve(item, "direct/")) return Admission::Duplicate;
         if (stopped) error = "post-processing stopped";
-        else if (!targets.contains(name)) error = "unregistered post-processing target: " + name;
+        else if (!targets.contains(item.targetName)) error = "unregistered post-processing target: " + item.targetName;
         else if (!worker.joinable()) error = "post-processing worker unavailable";
         else if (current.stalled) error = "post-processing worker stalled";
         else if (pending.size() >= current.capacity) error = "post-processing queue full";
@@ -145,14 +162,236 @@ PostProcessAdmission LocalPostProcessingManager::admit(const std::string& name,
     return PostProcessAdmission::Rejected;
 }
 
+namespace STI::Engine {
+
+// A local route and its destination share the same settlement. Each manager
+// evicts its own record independently. Neither record keeps consumers alive.
+class LocalPostProcessDelivery {
+public:
+    LocalPostProcessDelivery(const DeviceID& device, const PostProcessWorkItem& item,
+                             const PostProcessRequest* request)
+    {
+        auto target = request ? request->target() :
+            PostProcessTarget(RawEventTargetDevice(device), item.targetName);
+        try {
+            original = PostProcessRequest(target, copySequenceMetadata(item.options),
+                                          request ? request->trace() : CompressedStackTrace{});
+        } catch (const std::invalid_argument&) {
+            // Preserve the existing collection error for non-local options.
+            original = PostProcessRequest(target, item.options);
+        }
+        if (request && request->typedOptions)
+            original.typedOptions = std::make_shared<const AnalysisValue::Map>(*request->typedOptions);
+        original.identity = item.identity;
+        original.identity.delivery.reset();
+        original.identity.collection.reset();
+    }
+
+    PostProcessRequest original;
+
+    void observe(const ShotID& shot, const std::shared_ptr<SequenceCollection>& ledger,
+                 const PostProcessTarget& target, bool reconcile)
+    {
+        std::unique_lock lock(mutex);
+        // A generated collision stays in the retry window, but it no
+        // longer represents work. Its observers moved to the replacement.
+        if (displaced || observers.contains(ledger)) return;
+        if (destination) {
+            auto prior = destination;
+            lock.unlock();
+            prior->observe(shot, ledger, target, true);
+            return;
+        }
+        const bool matches = original.target() == target;
+        if (reconcile) ledger->reconcile(shot, original.identity.requestId, matches ? &original : nullptr);
+        else if (matches) ledger->expect(shot, original);
+        if (!matches) return;
+        auto prior = outcome;
+        if (!prior) observers.insert(ledger);
+        lock.unlock();
+        if (prior) settle(*ledger, *prior);
+    }
+
+    // An explicit ID can already exist at the partner before the owner
+    // routes it. Move pending observers to that original admission once.
+    void follow(const ShotID& shot, const std::shared_ptr<LocalPostProcessDelivery>& prior)
+    {
+        Observers waiting;
+        {
+            std::lock_guard lock(mutex);
+            destination = prior;
+            waiting.swap(observers);
+        }
+        for (const auto& observer : waiting)
+            if (auto ledger = observer.lock())
+                prior->observe(shot, ledger, original.target(), true);
+    }
+
+    void displace(const ShotID& shot, const std::shared_ptr<LocalPostProcessDelivery>& next)
+    {
+        Observers waiting;
+        {
+            std::lock_guard lock(mutex);
+            displaced = true;
+            waiting.swap(observers);
+        }
+        for (const auto& observer : waiting) {
+            if (auto ledger = observer.lock()) {
+                ledger->reconcile(shot, original.identity.requestId, &next->original);
+                next->observe(shot, ledger, next->original.target(), false);
+            }
+        }
+    }
+
+    static std::shared_ptr<const PostProcessingCompleteMessage> freeze(
+        const std::shared_ptr<const PostProcessingCompleteMessage>& message)
+    {
+        // Keep replay independent of both callback-owned buffers and the
+        // public completion message (whose binary fields are mutable).
+        if (message->status == PostProcessingStatus::Success) {
+            auto frozen = std::make_shared<PostProcessingCompleteMessage>(*message);
+            try {
+                frozen->results = copySequenceMetadata(message->results);
+            } catch (const std::invalid_argument&) {
+                frozen->results = {};
+                frozen->status = PostProcessingStatus::Failed;
+                frozen->errorMessage = "Collection result requires local data";
+            }
+            return frozen;
+        }
+        return message;
+    }
+
+    // A transport-only admission has no local completion to wait for.
+    // A local duplicate follows the destination's original admission.
+    bool local = false;
+    enum class Event { Completed, TimedOut, Returned };
+    using Listener = std::function<void(Event)>;
+
+    void track(Listener notify)
+    {
+        std::unique_lock lock(mutex);
+        if (destination) {
+            auto prior = destination;
+            lock.unlock();
+            prior->track(std::move(notify));
+            return;
+        }
+        if (outcome || !local)
+            notify(runningAfterTimeout ? Event::TimedOut : Event::Completed);
+        if (local && (!outcome || runningAfterTimeout))
+            listeners.push_back(std::move(notify));
+    }
+
+    void returned()
+    {
+        std::lock_guard lock(mutex);
+        runningAfterTimeout = false;
+        for (auto& notify : listeners) notify(Event::Returned);
+        listeners.clear();
+    }
+
+    void complete(const std::shared_ptr<const PostProcessingCompleteMessage>& message, bool running)
+    {
+        Observers waiting;
+        {
+            std::lock_guard lock(mutex);
+            if (outcome) return;
+            outcome = message;
+            runningAfterTimeout = running;
+            for (auto& notify : listeners)
+                notify(running ? Event::TimedOut : Event::Completed);
+            if (!running) listeners.clear();
+            waiting.swap(observers);
+        }
+        for (const auto& observer : waiting)
+            if (auto ledger = observer.lock()) settle(*ledger, *message);
+    }
+
+private:
+    static void settle(SequenceCollection& ledger, const PostProcessingCompleteMessage& message)
+    {
+        ledger.settle(message.shotID, message.identity.requestId,
+            message.status == PostProcessingStatus::Success ? &message.results : nullptr,
+            message.errorMessage);
+    }
+
+    using Observer = std::weak_ptr<SequenceCollection>;
+    using Observers = std::set<Observer, std::owner_less<Observer>>;
+    std::mutex mutex;
+    Observers observers;
+    std::vector<Listener> listeners;
+    bool runningAfterTimeout = false;
+    bool displaced = false;
+    std::shared_ptr<LocalPostProcessDelivery> destination;
+    std::shared_ptr<const PostProcessingCompleteMessage> outcome;
+};
+
+} // namespace STI::Engine
+
+STI::Engine::PostProcessRequest LocalPostProcessingManager::routedRequest(
+    const STI::Engine::PostProcessRequest& request, const PostProcessIdentity& identity)
+{
+    auto delivery = identity.delivery.lock();
+    auto routed = delivery ? delivery->original : request;
+    routed.identity = identity;
+    return routed;
+}
+
+bool LocalPostProcessingManager::prepare(PostProcessWorkItem& item, bool route,
+                                         STI::Engine::PostProcessRequest* request)
+{
+    using namespace STI::Engine;
+    auto incoming = route ? nullptr : item.identity.delivery.lock();
+    auto candidate = incoming ? incoming :
+        std::make_shared<LocalPostProcessDelivery>(deviceID, item, request);
+    std::shared_ptr<LocalPostProcessDelivery> delivery;
+    bool fresh, existingRoute;
+    {
+        std::lock_guard lock(history->mutex);
+        fresh = reserve(item, route ? "route/" : "direct/");
+        auto& record = history->records.at({item.shotID, item.identity.requestId});
+        if (fresh) {
+            if (!incoming) candidate->original.identity.requestId = item.identity.requestId;
+            candidate->local = !route;
+            record.delivery = candidate;
+            record.route = route;
+        }
+        delivery = record.delivery;
+        existingRoute = record.route;
+    }
+    // Execution gets its own bytes. A callback can mutate binary storage
+    // even through const MetaData, so keep replay metadata private.
+    if (fresh) {
+        item.options = candidate->original.options();
+        item.typedOptions = candidate->original.typedOptions;
+        if (!route) {
+            try {
+                item.options = copySequenceMetadata(item.options);
+            } catch (const std::invalid_argument&) {
+                // As at registration, non-local streams cannot be frozen.
+            }
+        }
+    }
+    if (incoming) {
+        if (!fresh && !item.identity.freshRoute && !existingRoute && incoming != delivery)
+            incoming->follow(item.shotID, delivery);
+    } else {
+        if (route) item.identity.delivery = delivery;
+        if (auto ledger = item.identity.collection.lock())
+            delivery->observe(item.shotID, ledger, candidate->original.target(), !fresh);
+    }
+    return fresh;
+}
+
 bool LocalPostProcessingManager::reserve(PostProcessWorkItem& item, const char* prefix)
 {
     auto& id = item.identity.requestId;
-    if (!id.empty()) return records.try_emplace({item.shotID, id}).second;
+    if (!id.empty()) return history->records.try_emplace({item.shotID, id}).second;
 
     do {
         id = prefix + issuer + "/" + std::to_string(nextNumber++);
-    } while (!records.try_emplace({item.shotID, id}).second);
+    } while (!history->records.try_emplace({item.shotID, id}).second);
     return true;
 }
 
@@ -173,15 +412,41 @@ void LocalPostProcessingManager::deliverRoute(PostProcessWorkItem& item, const D
             }
         }
         {
-            std::lock_guard guard(registryMutex);
+            std::unique_lock guard(registryMutex);
+            std::unique_lock historyLock(history->mutex);
             Invocation key{item.shotID, item.identity.requestId};
-            records.at(key).forwarded = result;
-            if (result != Admission::Unreachable) remember(key);
+            history->records.at(key).forwarded = result;
+
             if (generated && result == Admission::Duplicate) {
+                history->remember(key);
                 item.identity.requestId.clear();
                 reserve(item, "route/");
+                auto previous = item.identity.delivery.lock();
+                auto next = std::make_shared<STI::Engine::LocalPostProcessDelivery>(
+                    deviceID, item, &previous->original);
+                auto& replacement = history->records.at({item.shotID, item.identity.requestId});
+                replacement.route = true;
+                replacement.delivery = next;
+                item.identity.delivery = next;
                 active = !stopped;
+                historyLock.unlock();
+                guard.unlock();
+                previous->displace(item.shotID, next);
                 continue;
+            }
+            if (result != Admission::Unreachable) {
+                auto delivery = history->records.at(key).delivery;
+                historyLock.unlock();
+                guard.unlock();
+                // Never hold a history lock while entering a delivery.
+                delivery->track([weak = std::weak_ptr(history), key](auto event) {
+                    using Event = STI::Engine::LocalPostProcessDelivery::Event;
+                    if (auto owner = weak.lock()) {
+                        std::lock_guard lock(owner->mutex);
+                        if (event == Event::Returned) owner->retire(key);
+                        else owner->remember(key, event == Event::TimedOut);
+                    }
+                });
             }
         }
         if (result == Admission::Unreachable) {
@@ -194,20 +459,23 @@ void LocalPostProcessingManager::deliverRoute(PostProcessWorkItem& item, const D
     }
 }
 
-PostProcessAdmission LocalPostProcessingManager::forward(PostProcessWorkItem item, Delivery deliver)
+PostProcessAdmission LocalPostProcessingManager::forward(PostProcessWorkItem item, Delivery deliver,
+    STI::Engine::PostProcessRequest* request)
 {
     const bool missingRoute = !deliver;
     const bool generated = item.identity.requestId.empty();
+    if (!prepare(item, true, request)) return Admission::Duplicate;
+    item.identity.freshRoute = generated;
     std::string queueError;
     Route route;
     {
         std::lock_guard lock(registryMutex);
-        if (!reserve(item, "route/")) return Admission::Duplicate;
         route = [this, item, generated, deliver = std::move(deliver)](bool active) mutable {
             deliverRoute(item, deliver, generated, active);
         };
         if (!stopped && !missingRoute && outstandingRoutes >= current.capacity + 1) {
-            records.at({item.shotID, item.identity.requestId}).forwarded = Admission::Unreachable;
+            std::lock_guard historyLock(history->mutex);
+            history->records.at({item.shotID, item.identity.requestId}).forwarded = Admission::Unreachable;
             queueError = "post-processing routing queue full";
         }
         else if (!stopped && !missingRoute) {
@@ -223,7 +491,8 @@ PostProcessAdmission LocalPostProcessingManager::forward(PostProcessWorkItem ite
                 }
             }
             catch (const std::exception& e) {
-                records.at({item.shotID, item.identity.requestId}).forwarded = Admission::Unreachable;
+                std::lock_guard historyLock(history->mutex);
+                history->records.at({item.shotID, item.identity.requestId}).forwarded = Admission::Unreachable;
                 queueError = std::string("post-processing routing worker unavailable: ") + e.what();
             }
         }
@@ -237,17 +506,17 @@ PostProcessAdmission LocalPostProcessingManager::forward(PostProcessWorkItem ite
 std::optional<PostProcessAdmission> LocalPostProcessingManager::forwardedAdmission(
     const ShotID& shotID, const std::string& requestId) const
 {
-    std::lock_guard lock(registryMutex);
-    auto it = records.find({shotID, requestId});
-    return it == records.end() ? std::nullopt : it->second.forwarded;
+    std::lock_guard lock(history->mutex);
+    auto it = history->records.find({shotID, requestId});
+    return it == history->records.end() ? std::nullopt : it->second.forwarded;
 }
 
 std::shared_ptr<const PostProcessingCompleteMessage> LocalPostProcessingManager::outcome(
     const ShotID& shotID, const std::string& requestId) const
 {
-    std::lock_guard lock(registryMutex);
-    auto it = records.find({shotID, requestId});
-    return it == records.end() ? nullptr : it->second.outcome;
+    std::lock_guard lock(history->mutex);
+    auto it = history->records.find({shotID, requestId});
+    return it == history->records.end() ? nullptr : it->second.outcome;
 }
 
 PostProcessingTargetBuilder LocalPostProcessingManager::addPostProcessingSequenceTarget(
@@ -296,31 +565,114 @@ void LocalPostProcessingManager::enqueueSequence(
         auto target = sequenceTargets.find(message->targetName);
         if (stopped) message->errorMessage = "Sequence processing stopped";
         else if (target == sequenceTargets.end()) message->errorMessage = "Unknown sequence target";
-        else if (invocation.request.collect || invocation.request.wait)
-            message->errorMessage = "Collection is unavailable in end-only analysis";
+        else if (auto& source = invocation.request.collect; source &&
+                 (source->isAbstract() || source->device().deviceID() != deviceID))
+            message->errorMessage = "Collection requires a shot target on the same local device";
+        else if (auto wait = invocation.request.wait; wait && (!std::isfinite(*wait) || *wait < 0))
+            message->errorMessage = "Invalid collection wait";
         else try {
             finals.startWith([this](auto run) { return std::thread(managerWorker(this, std::move(run))); });
             // Copy only the handle under the registry lock. Each consumer gets
             // its own detached plan, copied on the final worker.
-            if (finals.addEvent([this, snapshot, message, inputs = std::move(inputs),
+            std::shared_ptr<STI::Engine::SequenceCollection> collection;
+            auto cutoff = Clock::time_point::max();
+            if (auto& source = invocation.request.collect) {
+                collection = inputs->collection(*source);
+                if (auto seconds = invocation.request.wait) {
+                    auto start = snapshot->finalizedAt;
+                    auto delay = std::chrono::duration<double>(*seconds);
+                    if (delay < cutoff - start)
+                        cutoff = start + std::chrono::duration_cast<Clock::duration>(delay);
+                }
+            }
+            Route finish = [this, snapshot, message, collection, cutoff, inputs,
                                  callback = target->second.function,
                                  options = invocation.request.options](bool execute) mutable {
-                if (!execute) message->errorMessage = "Sequence processing stopped before execution";
+                if (!execute) {
+                    if (message->errorMessage.empty())
+                        message->errorMessage = "Sequence processing stopped before execution";
+                }
                 else try {
-                    message->results = (*callback)(snapshot->copy(), options);
+                    auto view = snapshot->copy();
+                    if (collection) view->rows = collection->rows(*snapshot, cutoff);
+                    message->results = (*callback)(view, options);
                     message->status = PostProcessingStatus::Success;
                 }
                 catch (const std::exception& e) { message->errorMessage = e.what(); }
                 catch (...) { message->errorMessage = "Sequence callback failed"; }
+                collection.reset();
                 inputs.reset();
                 publishSequence(message);
-            })) return;
+            };
+            if (collection && cutoff > Clock::now() && collection->pending(signal)) {
+                if (!coordinator.joinable())
+                    coordinator = std::thread(managerWorker(this, [this] { coordinate(); }));
+                waiting.emplace(FinalKey{snapshot->seqid, invocation.requestId},
+                                Wait{collection, cutoff, message, std::move(finish)});
+                signal->notify();
+                return;
+            }
+            if (finals.addEvent(finish)) return;
             message->errorMessage = "Sequence queue closed";
         }
         catch (const std::exception& e) { message->errorMessage = e.what(); }
     }
     lock.unlock();
     publishSequence(message);
+}
+
+// No worker is occupied by a pending consumer. The timestamp on each slot
+// enforces the cutoff even when the final worker runs much later.
+void LocalPostProcessingManager::coordinate()
+{
+    for (;;) {
+        std::unique_lock lock(registryMutex);
+        if (stopped) return;
+        std::unique_lock wake(signal->mutex);
+        auto revision = signal->revision;
+        auto next = Clock::time_point::max();
+        for (auto it = waiting.begin(); it != waiting.end();) {
+            auto& wait = it->second;
+            if (Clock::now() >= wait.cutoff || !wait.collection->pending(signal)) {
+                finals.addEvent(wait.finish);
+                it = waiting.erase(it);
+            } else {
+                next = std::min(next, wait.cutoff);
+                ++it;
+            }
+        }
+        lock.unlock();
+        auto changed = [&] { return revision != signal->revision; };
+        if (next == Clock::time_point::max()) signal->changed.wait(wake, changed);
+        else signal->changed.wait_until(wake, next, changed);
+    }
+}
+
+std::vector<STI::Device::PendingCollection> LocalPostProcessingManager::pendingCollections() const
+{
+    std::lock_guard lock(registryMutex);
+    std::vector<PendingCollection> result;
+    for (const auto& [key, wait] : waiting)
+        result.push_back({key.first, key.second, wait.collection->pending(signal)});
+    return result;
+}
+
+bool LocalPostProcessingManager::cancelCollection(const STI::Engine::SequenceID& id,
+                                                   const std::string& requestId)
+{
+    Route finish;
+    {
+        std::lock_guard lock(registryMutex);
+        auto entry = waiting.find({id, requestId});
+        if (entry == waiting.end() || Clock::now() >= entry->second.cutoff ||
+            !entry->second.collection->pending(signal)) return false;
+        entry->second.message->errorMessage = "Sequence collection canceled";
+        finish = std::move(entry->second.finish);
+        waiting.erase(entry);
+    }
+    signal->notify();
+    finish(false);
+    return true;
 }
 
 void LocalPostProcessingManager::publishSequence(
@@ -363,6 +715,9 @@ void LocalPostProcessingManager::stop()
             changed.notify_all();
             forwarding = routes.closeAndTakePending();
             finalWork = finals.closeAndTakePending();
+            for (auto& [key, wait] : waiting) finalWork.push_back(std::move(wait.finish));
+            waiting.clear();
+            signal->notify();
         }
         for (auto& finish : finalWork) finish(false);
         for (auto& route : forwarding) route(false);
@@ -375,6 +730,7 @@ void LocalPostProcessingManager::stop()
     if (workerManager == this) return;
     std::call_once(joinOnce, [this] {
         routes.stop();
+        if (coordinator.joinable()) coordinator.join();
         finals.stop();
         if (worker.joinable()) worker.join();
         if (watchdog.joinable()) watchdog.join();
@@ -402,22 +758,24 @@ bool LocalPostProcessingManager::resolveOwnerPersistenceManager(const DeviceID& 
     return ownerPM != 0;
 }
 
-void LocalPostProcessingManager::remember(const Invocation& key)
+void LocalPostProcessingManager::History::remember(const Invocation& key, bool running)
 {
-    // Count a timeout at settlement. If it ages out while still running,
-    // defer only the record removal until the worker returns.
+    // Count timeouts at settlement but protect the ID until the worker returns.
+    records.at(key).runningAfterTimeout = running;
     completed.push_back(key);
     if (completed.size() > 4096) {
-        const auto& oldest = completed.front();
-        if (active && current.stalled && active->shotID == oldest.first &&
-            active->identity.requestId == oldest.second) {
-            activeOutsideWindow = true;
-        }
-        else {
-            records.erase(oldest);
-        }
+        auto oldest = records.find(completed.front());
+        if (oldest->second.runningAfterTimeout) oldest->second.expired = true;
+        else records.erase(oldest);
         completed.pop_front();
     }
+}
+
+void LocalPostProcessingManager::History::retire(const Invocation& key)
+{
+    auto it = records.find(key);
+    if (it->second.expired) records.erase(it);
+    else it->second.runningAfterTimeout = false;
 }
 
 void LocalPostProcessingManager::configure(std::size_t capacity, unsigned fetchMs, unsigned fitMs)
@@ -438,7 +796,10 @@ STI::Device::PostProcessingState LocalPostProcessingManager::state() const
     auto snapshot = current;
     snapshot.queueDepth = pending.size();
     snapshot.outstandingRoutes = outstandingRoutes;
-    snapshot.records = records.size();
+    {
+        std::lock_guard lock(history->mutex);
+        snapshot.records = history->records.size();
+    }
     snapshot.stopped = stopped;
     if (active) {
         snapshot.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
@@ -530,9 +891,15 @@ void LocalPostProcessingManager::work()
         }
         bool timedOut = current.stalled;
         active.reset();
-        if (activeOutsideWindow) {
-            records.erase({item->shotID, item->identity.requestId});
-            activeOutsideWindow = false;
+        if (timedOut) {
+            std::shared_ptr<STI::Engine::LocalPostProcessDelivery> delivery;
+            {
+                std::lock_guard guard(history->mutex);
+                Invocation key{item->shotID, item->identity.requestId};
+                delivery = history->records.at(key).delivery;
+                history->retire(key);
+            }
+            delivery->returned();
         }
         current.phase = "idle";
         current.stalled = canceled = false;
@@ -571,7 +938,7 @@ MetaData LocalPostProcessingManager::execute(const PostProcessWorkItem& item)
         if (stopped) throw std::runtime_error("post-processing stopped before fit");
         beginPhase("fit", current.fitTimeoutMs);
     }
-    return (*function)(shotResult, item.options);
+    return (*function)(shotResult, item.options, item.typedOptions.get());
 }
 
 void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& item,
@@ -583,6 +950,8 @@ void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& ite
     auto mess = std::make_shared<PostProcessingCompleteMessage>(trace);
     mess->shotID = item.shotID;
     mess->identity = item.identity;
+    mess->identity.freshRoute = false;
+    mess->identity.delivery.reset();
     mess->options = item.options;
     mess->targetName = item.targetName;
     mess->status = status;
@@ -593,13 +962,20 @@ void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& ite
         mess->errorMessage = errorMessage;
     }
 
+    auto replay = STI::Engine::LocalPostProcessDelivery::freeze(mess);
+    std::shared_ptr<STI::Engine::LocalPostProcessDelivery> delivery;
+    bool running;
     {
         std::lock_guard lock(registryMutex);
-        auto& recorded = records.at({item.shotID, item.identity.requestId}).outcome;
-        if (recorded) return;
-        recorded = mess;
-        remember({item.shotID, item.identity.requestId});
+        running = active.get() == &item && current.stalled;
+        std::lock_guard historyLock(history->mutex);
+        auto& record = history->records.at({item.shotID, item.identity.requestId});
+        if (record.outcome) return;
+        record.outcome = mess;
+        delivery = record.delivery;
+        history->remember({item.shotID, item.identity.requestId}, running);
     }
+    delivery->complete(replay, running);
     if (dispatcher) {
         try {
             dispatcher->addMessage(std::make_shared<PostProcessingCompleteMessage>(*mess));
