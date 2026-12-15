@@ -23,11 +23,21 @@ namespace Device
 {
 
 
+struct SequenceRetentionUsage {
+    size_t pendingRuns = 0;
+    uint64_t retainedBytes = 0;
+    uint64_t rejectedRuns = 0;
+    size_t maxRuns = 0;
+    uint64_t maxBytes = 0;
+};
+
 class PersistenceManager : public STI::Utils::FileHolderFactory
 {
 public:
 
     virtual ~PersistenceManager() {}
+
+    virtual SequenceRetentionUsage sequenceRetentionUsage() const { return {}; }
 
     virtual bool findShot(const STI::Engine::ShotID& sid) = 0;
 

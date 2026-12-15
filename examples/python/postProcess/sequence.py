@@ -13,7 +13,13 @@ class Simulation(sti.LocalDevice):
 
 def summarize(sequence, options, rows):
     assert sequence.finalized and rows is None
-    return {options["label"]: len(sequence.shots)}
+    # The scheduler keeps the inputs available until this callback returns.
+    points = 0
+    for index in sorted(sequence.sequence.sequenceTable):
+        shot = sequence.loadShot(index)
+        assert shot.sid == sequence.shots[index]
+        points += 1
+    return {options["label"]: points}
 
 
 def wait_for(scheduler, job_id):

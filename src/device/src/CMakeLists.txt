@@ -152,6 +152,7 @@ add_library(stidevice SHARED
     SequenceID.cpp
     SequenceJob.cpp
     SequenceResult.cpp
+    SequenceRetention.cpp
     ShotConfig.cpp
     ShotID.cpp
     ShotResult.cpp

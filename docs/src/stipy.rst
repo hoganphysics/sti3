@@ -970,8 +970,16 @@ After a closed sequence settles, including save attempts, each callback gets
 its own snapshot of the finalized ``SequenceResult``. Use ``seqid``, ``canceled``,
 ``sequence.sequenceTable``, ``outcomes`` and ``shots``. Join by ``SequenceIndex``
 including the repeat. Canceled and partial runs may lack shot IDs. A shot ID
-alone does not guarantee readable files. This local end-only API does not
-load shots, collect per-shot results or transport requests over CORBA.
+alone does not guarantee readable files. Use ``sequence.loadShot(index)`` inside
+the callback to load a saved shot on demand. This local end-only API excludes
+per-shot result collection and remote requests.
+
+The owner keeps the inputs available while callbacks are queued or running.
+Each callback releases its reader on return or exception. Stopping the queue
+releases pending readers and lets the running callback finish. If a retention
+limit prevents registration, the request receives a failed completion with
+the reason from ``inputError``. Acquisition continues. Use a manual reader
+only if you need to keep files beyond the callback.
 
 Final callbacks run serially on a separate worker and may overlap arbitrary
 per-shot callbacks. Synchronize shared state. Return a dictionary with string keys.
@@ -996,3 +1004,76 @@ automatic retries.
 
 Run ``python examples/python/postProcess/sequence.py`` to simulate three points
 locally. The example prints a single dictionary with ``points`` equal to three.
+
+Reading a local sequence on demand
+++++++++++++++++++++++++++++++++++
+
+Use the full ``SequenceIndex(index, repeat)`` from the final scan table.
+A repeated point has its own shot. The table contains scan overrides, and
+``shots`` records assigned IDs. Either may exist even when a save failed.
+``loadShot`` asks the owner's persistence manager for one ``ShotResult``.
+It raises ``stipy.ShotUnavailableError`` with the index, repeat and reason
+for an unknown row, missing ID, incomplete save, missing or expired file,
+or unreachable owner. Reading never changes the recorded outcome.
+
+For a manual reader, register while the sequence is still live. Fetch the
+final snapshot after playback and saves have settled. Keep the reader open
+while consuming files, including any image data needed for an image mean.
+
+.. code-block:: py
+
+    manager = device.getPersistenceManager()
+    live = manager.getSequenceResult(run.seqid)
+    with live.retainInputs():
+        # Submit the points and wait for sequence completion here.
+        result = manager.getSequenceResult(run.seqid)
+        if result.inputError:
+            raise RuntimeError(result.inputError)
+        for index in sorted(result.sequence.sequenceTable):
+            try:
+                shot = result.loadShot(index)
+            except stipy.ShotUnavailableError as error:
+                print(error)
+                continue
+            print(index, shot.sid, shot.getMeasurements())
+
+See ``examples/python/postProcess/loadSequenceShots.py`` for a complete
+seven-point simulation. In C++, keep each non-null handle returned by
+``retainInputs()`` in scope until finished. Release it with ``reset()``.
+Python readers support ``close()`` and context manager cleanup on exceptions.
+A late registration after release fails. Previously saved durable data may
+still load. Remote access and replay after restart are outside this contract.
+
+The local scheduler reserves inputs from submission through final dispatch
+so a late consumer can read early shots. It releases that reservation even
+on cancellation or when no reader registers. The last reader releases the
+pins. Files still in the ordinary five-shot transient cache follow its
+normal eviction policy. Holding a snapshot or shot object alone does not
+reserve files. There is no time limit on an active reader.
+
+The owner keeps admitted plans available for late registration until
+finalization. While a reader is active, the final index stays available through
+``getSequenceResult`` even after five newer runs. The original submission
+view can also call ``loadShot`` after finalization. Each load provides separate
+measurement metadata. Files are shared and should be treated as read-only.
+A missing file or a change in its saved length raises ``ShotUnavailableError``
+without changing the recorded save outcome. Length checks cannot detect
+same-size corruption. Saved file lengths stay with local snapshots after
+release so later loads can still check cached files. Repositories sharing a
+base use separate temporary directories and clean up independently.
+After owner shutdown, existing readers keep local
+transient files alive for already loaded shots, but new loads fail.
+
+Set ``sequenceMaxRuns`` (default 32) and ``sequenceMaxBytes`` (default
+1073741824, one GiB) in the device's ``PersistenceManager`` configuration
+before startup. The byte budget charges the shot object, measurement values,
+inline payloads and distinct backing file sizes per shot. This estimates
+retained inputs. It excludes allocator overhead, auxiliary metadata, normal
+repository storage and memory allocated by analysis code. Allow headroom
+for these and for overlapping scans. Image pixels stay in their saved files.
+
+``manager.sequenceRetentionUsage()`` reports ``pendingRuns``, ``retainedBytes``,
+``maxRuns``, ``maxBytes`` and cumulative ``rejectedRuns``. At either limit,
+``inputError`` identifies the rejection, new reader registration fails and
+the scan continues saving. A reader registered before byte exhaustion should
+check the final error before analysis. Existing runs keep their reservations.

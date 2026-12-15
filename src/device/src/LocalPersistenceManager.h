@@ -15,6 +15,7 @@
 #include <sti/utils/Configuration.h>
 
 #include <memory>
+#include "SequenceRetention.h"
 #include <mutex>
 
 
@@ -39,6 +40,10 @@ public:
         const std::shared_ptr<STI::Device::DeviceCollection>& collection,
         const std::shared_ptr<STI::Device::VersionManager>& versionManager);
     ~LocalPersistenceManager();
+
+    std::shared_ptr<STI::Engine::SequenceInputs> beginSequenceInputs(
+        STI::Engine::SequenceResult& result, const std::shared_ptr<PersistenceManager>& owner);
+    SequenceRetentionUsage sequenceRetentionUsage() const override;
 
     bool findShot(const STI::Engine::ShotID& sid);
 
@@ -102,6 +107,7 @@ public:
     bool makeLogPath(const STI::Utils::TimeStamp& timestamp, const DeviceID& deviceID, std::string& logPath);
 
 private:
+    std::shared_ptr<STI::Engine::SequenceRetention> retention;
     struct ImportRegistryState;
 
     void handleMessage(const std::shared_ptr<STI::Device::EngineSchedulerMessage>& mess);

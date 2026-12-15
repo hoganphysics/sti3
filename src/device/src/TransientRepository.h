@@ -41,15 +41,23 @@ public:
 
     bool saveShot(const ShotID& sid, const std::shared_ptr<FullShotResult>& fullShotResult);
 
+    // Register before the virtual save so concurrent eviction cannot race admission.
+    std::shared_ptr<ShotResult> pinFiles(const std::shared_ptr<ShotResult>& shot);
+
     bool saveSequenceParseResult(const SequenceEntryID& id, const std::shared_ptr<ParseResult>& parseResult, const EngineJobStatus& parseStatus);
     bool updateSequence(const SequenceEntryID& id, const ShotID& shotID, const EngineJobStatus& shotStatus);
     bool saveSequence(const SequenceID& seqid, const std::shared_ptr<SequenceResult>& sequenceResult);
 
 private:
 
+    struct FilePin;
+    std::mutex pinMutex;
+    std::map<ShotID, std::weak_ptr<FilePin>> pins;
+
     ResultsPaths preparePaths();
 
     std::string tempResultsPath;
+    std::string directoryKey;
 
     std::shared_ptr<STI::Utils::FileServer> fileServer;
 

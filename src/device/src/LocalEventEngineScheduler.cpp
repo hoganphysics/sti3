@@ -843,6 +843,10 @@ AddSequenceStatus LocalEventEngineScheduler::addSequence(const std::shared_ptr<S
     mergeAnalysis(analysis, declarations, "submission");
     result->sequence->shotConfig.shotType = ShotType::Sequence;
     result->sequence->shotConfig.jobSourceID = source;
+    std::shared_ptr<SequenceInputs> inputs;
+    if (auto local = std::dynamic_pointer_cast<LocalPersistenceManager>(persistenceManager)) {
+        inputs = local->beginSequenceInputs(*result, persistenceManager);
+    }
     if (persistenceManager) {
         persistenceManager->addSequence(result->copy());
     }
@@ -854,6 +858,7 @@ AddSequenceStatus LocalEventEngineScheduler::addSequence(const std::shared_ptr<S
 
     auto job = std::make_shared<SequenceJob>(jobID, localDeviceID, result->sequence, result);
     job->analysis = std::move(analysis);
+    job->inputs = std::move(inputs);
     addSequenceJob(job);
 
     return addSequenceStatus;
@@ -1454,8 +1459,10 @@ void LocalEventEngineScheduler::completeSequenceJob(const std::shared_ptr<Sequen
     auto live = local ? local->cacheFinalSequence(job->sequenceResult) : nullptr;
     auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
     message->toCompleteList(job);
-    pendingUpdates.push_back({std::move(message), {}, std::move(retired), std::move(live)});
-    if (!job->analysis.empty()) pendingUpdates.back().finalized = job;
+    // Keep the submission reference through final dispatch. Release it outside
+    // jobMutex even for an empty, canceled or unobserved sequence.
+    pendingUpdates.push_back({std::move(message), {}, std::move(retired), std::move(live),
+                              job->analysis.empty() ? nullptr : job, std::move(job->inputs)});
     jobCondition.notify_all();
 }
 

@@ -76,6 +76,7 @@ add_executable(sti3_test_device
   device/eventengine_stop_engine_tests.cpp
   device/eventengine_sequence_mode_tests.cpp
   device/sequencejob_tests.cpp
+  device/sequenceretention_tests.cpp
   device/raweventgroup_tests.cpp
   device/shotid_tests.cpp
   device/shotresult_tests.cpp

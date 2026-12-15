@@ -282,6 +282,14 @@ void LocalPostProcessingManager::enqueueSequence(
     message->key = invocation.request.key;
     message->errorMessage = invocation.error;
 
+    // The scheduler holds the submission through dispatch. Each queued request
+    // needs its own reference, even while an earlier callback is running.
+    auto inputs = snapshot->retainInputs();
+    if (!inputs && message->errorMessage.empty()) {
+        message->errorMessage = snapshot->inputError();
+        if (message->errorMessage.empty()) message->errorMessage = "Sequence inputs expired";
+    }
+
     std::unique_lock lock(registryMutex);
     if (!finalRecords.try_emplace({snapshot->seqid, invocation.requestId}).second) return;
     if (message->errorMessage.empty()) {
@@ -294,8 +302,9 @@ void LocalPostProcessingManager::enqueueSequence(
             finals.startWith([this](auto run) { return std::thread(managerWorker(this, std::move(run))); });
             // Copy only the handle under the registry lock. Each consumer gets
             // its own detached plan, copied on the final worker.
-            if (finals.addEvent([this, snapshot, message, callback = target->second.function,
-                                 options = invocation.request.options](bool execute) {
+            if (finals.addEvent([this, snapshot, message, inputs = std::move(inputs),
+                                 callback = target->second.function,
+                                 options = invocation.request.options](bool execute) mutable {
                 if (!execute) message->errorMessage = "Sequence processing stopped before execution";
                 else try {
                     message->results = (*callback)(snapshot->copy(), options);
@@ -303,6 +312,7 @@ void LocalPostProcessingManager::enqueueSequence(
                 }
                 catch (const std::exception& e) { message->errorMessage = e.what(); }
                 catch (...) { message->errorMessage = "Sequence callback failed"; }
+                inputs.reset();
                 publishSequence(message);
             })) return;
             message->errorMessage = "Sequence queue closed";

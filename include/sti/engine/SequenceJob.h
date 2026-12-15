@@ -21,6 +21,7 @@ namespace Engine
 
 class Sequence;
 class SequenceResult;
+class SequenceInputs;
 struct SequenceOutcome;
 
 
@@ -55,6 +56,7 @@ public:
 
     std::vector<SequenceInvocation> analysis;
 
+    std::shared_ptr<SequenceInputs> inputs;
     STI::Utils::TimeStamp lastJobTimestamp;
     
     // STI::Utils::OrderedBufferMap<EngineJobID, std::shared_ptr<EventEngineJob>> runningJobs;

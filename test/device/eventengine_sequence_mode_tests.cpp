@@ -13,6 +13,7 @@
 #include <sti/engine/RawEvent.h>
 #include <sti/engine/RawEventGroup.h>
 #include <sti/engine/RawEventTarget.h>
+#include <sti/engine/ResultTicketManager.h>
 #include <sti/engine/Sequence.h>
 #include <sti/engine/STI_Exception.h>
 #include <limits>
@@ -32,6 +33,7 @@
 #include "LocalDeviceMessageDispatcher.h"
 #include "LocalDeviceMessageHandler.h"
 #include "EventEngine.h"
+#include "LocalFileServer.h"
 #include "LocalPersistenceManager.h"
 #include "TransientRepository.h"
 #include <sti/device/DeviceMessageReceiver.h>
@@ -111,7 +113,10 @@ class SequenceModeDevice : public LocalDevice
 {
 public:
     SequenceModeDevice(const std::string& name, unsigned short module, const std::string& sequenceMode)
-        : LocalDevice(name, "127.0.0.1", module, "root", makeDeviceConfig(name, sequenceMode))
+        : SequenceModeDevice(name, module, makeDeviceConfig(name, sequenceMode)) {}
+
+    SequenceModeDevice(const std::string& name, unsigned short module, const Configuration& config)
+        : LocalDevice(name, "127.0.0.1", module, "root", config)
     {
         addChannel(0, ChannelType::Output, MixedValueType::Empty, MixedValueType::Double, "out");
     }
@@ -316,6 +321,10 @@ TEST_CASE("Sequence scheduler seals an open scan during a save and publishes onc
     auto play = scheduler->play(parse.pid, source);
     REQUIRE(play.status == EngineJobStatus::New);
     REQUIRE(repo->entered.get_future().wait_for(std::chrono::seconds(4)) == std::future_status::ready);
+    std::shared_ptr<SequenceResult> live;
+    REQUIRE(persistence->getSequenceResult(id, live));
+    auto reader = live->retainInputs();
+    REQUIRE(reader);
     scheduler->closeSequence(id);
     if (cancel) scheduler->cancelSequence(id);
     CHECK(scheduler->parse(shot, id).status != EngineJobStatus::New);
@@ -340,6 +349,12 @@ TEST_CASE("Sequence scheduler seals an open scan during a save and publishes onc
     CHECK(result->outcomes.at(index).save == (repo->fail ? SequenceSave::Failed :
         repo->partial ? SequenceSave::Partial : SequenceSave::Saved));
     if (repo->fail) CHECK(result->outcomes.at(index).saveReason == "Simulated write failure");
+    if (repo->fail || repo->partial) {
+        CHECK_THROWS_AS(result->loadShot(index), STI::Engine::ShotUnavailableError);
+    } else {
+        CHECK(result->loadShot(index)->sid == play.sid);
+    }
+    reader.reset();
     REQUIRE(result->sequence->sequenceTable.at(index).overwritten.size() == 2);
     CHECK(result->sequence->sequenceTable.at(index).overwritten.begin()->value == MixedValue(3.0));
     CHECK(result->sequence->sequenceTable.at(index).overwritten.rbegin()->value == MixedValue(4.0));
@@ -349,6 +364,61 @@ TEST_CASE("Sequence scheduler seals an open scan during a save and publishes onc
     CHECK(result->sequence->sequenceTable.contains(index));
     CHECK(result->outcomes.contains(index));
     CHECK(count->load() == 1);
+}
+
+TEST_CASE("Delayed tickets discover retained shots after scheduler eviction",
+    "[eventengine][sequence][retention]")
+{
+    using namespace STI::Engine;
+    SequenceModeDevice device("DelayedTicket", 39, "Normal");
+    auto scheduler = schedulerFor(device);
+    auto persistence = persistenceFor(device);
+    persistence->setShotRepository(std::make_shared<TransientRepository>(
+        std::filesystem::temp_directory_path().string(),
+        std::make_shared<STI::Utils::LocalFileServer>(device.getID())));
+    auto source = makeSource();
+    auto id = scheduler->addSequence(std::make_shared<Sequence>(), source).seqid;
+    std::shared_ptr<SequenceResult> result;
+    REQUIRE(persistence->getSequenceResult(id, result));
+    auto reader = result->retainInputs();
+    REQUIRE(reader);
+
+    auto waitForCompletion = [&](const auto& job) {
+        for (int i = 0; i < 500 && scheduler->getStatus(job) != EngineJobStatus::Completed; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        REQUIRE(scheduler->getStatus(job) == EngineJobStatus::Completed);
+    };
+    ShotID first;
+    for (int i = 0; i < 7; ++i) {
+        auto shot = makeSequenceShot(*scheduler, device.getID(), source);
+        auto parse = scheduler->parse(shot, id);
+        REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Completed);
+        auto play = scheduler->play(parse.pid, source);
+        waitForCompletion(play.sid);
+        if (i == 0) {
+            first = play.sid;
+            REQUIRE(persistence->findShot(first));
+        }
+    }
+    scheduler->closeSequence(id);
+    waitForCompletion(id);
+    REQUIRE(persistence->getSequenceResult(id, result));
+    REQUIRE(result->finalized);
+    REQUIRE(scheduler->getStatus(first) == EngineJobStatus::NotFound);
+    REQUIRE(result->loadShot(SequenceIndex(0, 0))->sid == first);
+    std::shared_ptr<ShotResult> shot;
+    REQUIRE(persistence->getShotResult(first, shot));
+    CHECK(persistence->findShot(first));
+    ResultTicketManager<> tickets(persistence, scheduler);
+    CHECK(tickets.makeTicket(first)->getStatus() == Ticket::TicketStatus::Complete);
+
+    reader.reset();
+    for (int i = 0; i < 300 && persistence->sequenceRetentionUsage().pendingRuns; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    REQUIRE(persistence->sequenceRetentionUsage().pendingRuns == 0);
+    CHECK_FALSE(persistence->findShot(first));
+    CHECK_FALSE(persistence->getShotResult(first, shot));
+    CHECK(tickets.makeTicket(first)->getStatus() == Ticket::TicketStatus::Canceled);
 }
 
 TEST_CASE("Sequence scheduler finalizes empty, skipped and canceled plans without more work", "[eventengine][sequence]")
@@ -380,6 +450,10 @@ TEST_CASE("Sequence scheduler finalizes empty, skipped and canceled plans withou
     CHECK(result->finalized);
     CHECK(result->outcomes.size() == 2);
     CHECK(result->shots.empty());
+    for (int i = 0; i < 300 && persistence->sequenceRetentionUsage().pendingRuns; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(persistence->sequenceRetentionUsage().pendingRuns == 0);
+    CHECK_FALSE(result->retainInputs());
 }
 
 struct RecordingEvent : NoopEvent {
@@ -2674,4 +2748,146 @@ TEST_CASE("Submitted sequence analysis survives failed parses and cancellation",
     CHECK(snapshot->canceled == partial);
     CHECK(snapshot->outcomes.at(SequenceIndex(0, 0)).execution == SequenceExecution::ParseFailed);
     if (partial) CHECK(snapshot->outcomes.size() == 2);
+}
+
+TEST_CASE("Automatic sequence readers survive eviction and an earlier callback failure",
+    "[eventengine][sequenceanalysis][retention]")
+{
+    using namespace STI::Engine;
+    using namespace STI::Device;
+    using namespace std::chrono_literals;
+
+    SequenceModeDevice device("Automatic", 54, "Normal");
+    auto scheduler = schedulerFor(device);
+    auto persistence = persistenceFor(device);
+    auto repo = std::make_shared<TransientRepository>(std::filesystem::temp_directory_path().string(),
+        std::make_shared<STI::Utils::LocalFileServer>(device.getID()));
+    persistence->setShotRepository(repo);
+    std::shared_ptr<PostProcessingManager> base;
+    REQUIRE(device.getPostProcessingManager(base));
+    auto manager = std::dynamic_pointer_cast<LocalPostProcessingManager>(base);
+    REQUIRE(manager);
+
+    auto started = std::make_shared<std::promise<void>>();
+    auto ready = started->get_future();
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto loaded = std::make_shared<std::promise<ShotID>>();
+    auto result = loaded->get_future();
+    const SequenceIndex first(0, 1);
+    device.addPostProcessingSequenceTarget("fail", [](auto, const auto&) -> STI::Utils::MetaData {
+        throw std::runtime_error("first analysis failed");
+    });
+    device.addPostProcessingSequenceTarget("read", [started, gate, loaded, first](auto snapshot, const auto&) {
+        started->set_value();
+        if (gate.wait_for(5s) != std::future_status::ready) throw std::runtime_error("reader timeout");
+        loaded->set_value(snapshot->loadShot(first)->sid);
+        return STI::Utils::MetaData{};
+    });
+
+    auto source = makeSource();
+    auto plan = makeSequence(source);
+    for (int i = 1; i <= 6; ++i) plan->addEntry(SequenceIndex(i, 0), {});
+    plan->addEntry(first, {});
+    plan->postProcessSequence({PostProcessTarget("Automatic", "fail")});
+    plan->postProcessSequence({PostProcessTarget("Automatic", "read")});
+    auto id = scheduler->addSequence(plan, source).seqid;
+    // Play repeat one before repeat zero. No explicit reader holds this run.
+    ShotID expected;
+    for (int i = -1; i <= 6; ++i) {
+        auto index = i < 0 ? first : SequenceIndex(i, 0);
+        auto shot = makeSequenceShot(*scheduler, device.getID(), source);
+        auto parse = scheduler->parse(shot, SequenceEntryID(id, index));
+        REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Completed);
+        auto play = scheduler->play(parse.pid, source);
+        REQUIRE(play.status == EngineJobStatus::New);
+        scheduler->waitForSettlement(play.sid);
+        if (i < 0) expected = play.sid;
+    }
+
+    REQUIRE(ready.wait_for(3s) == std::future_status::ready);
+    auto failed = manager->sequenceOutcome(id, "sequence-1");
+    REQUIRE(failed);
+    CHECK(failed->errorMessage == "first analysis failed");
+    CHECK_FALSE(repo->findShotResult(expected));
+    CHECK(persistence->findShot(expected));
+    CHECK(persistence->sequenceRetentionUsage().retainedBytes > 0);
+
+    // A subsequent canceled run queues behind this reader. Stopping must
+    // release its inputs without running its callback or invalidating ours.
+    auto pending = std::make_shared<Sequence>();
+    pending->postProcessSequence({PostProcessTarget("Automatic", "read")});
+    pending->postProcessSequence({PostProcessTarget("Automatic", "unknown")});
+    auto canceled = scheduler->addSequence(pending, source).seqid;
+    scheduler->cancelSequence(canceled);
+    auto awaitOutcome = [&](const SequenceID& run, const std::string& request) {
+        for (int i = 0; i < 300 && !manager->sequenceOutcome(run, request); ++i)
+            std::this_thread::sleep_for(10ms);
+        return manager->sequenceOutcome(run, request);
+    };
+    REQUIRE(awaitOutcome(canceled, "sequence-2"));
+    REQUIRE(persistence->sequenceRetentionUsage().pendingRuns == 2);
+    auto stopping = std::async(std::launch::async, [manager] { manager->stop(); });
+    auto abandoned = awaitOutcome(canceled, "sequence-1");
+    REQUIRE(abandoned);
+    CHECK(abandoned->errorMessage == "Sequence processing stopped before execution");
+    for (int i = 0; i < 100 && persistence->sequenceRetentionUsage().pendingRuns == 2; ++i)
+        std::this_thread::sleep_for(10ms);
+    CHECK(persistence->sequenceRetentionUsage().pendingRuns == 1);
+    release.set_value();
+    stopping.get();
+    auto success = manager->sequenceOutcome(id, "sequence-2");
+    REQUIRE(success);
+    INFO(success->errorMessage);
+    REQUIRE(success->status == PostProcessingStatus::Success);
+    REQUIRE(result.wait_for(0s) == std::future_status::ready);
+    CHECK(result.get() == expected);
+    CHECK_FALSE(persistence->findShot(expected));
+    CHECK(persistence->sequenceRetentionUsage().pendingRuns == 0);
+    CHECK(persistence->sequenceRetentionUsage().retainedBytes == 0);
+}
+
+TEST_CASE("Sequence callback quota failures preserve acquisition and report the input error",
+    "[eventengine][sequenceanalysis][retention]")
+{
+    using namespace STI::Engine;
+    using namespace STI::Device;
+    using namespace std::chrono_literals;
+    const auto limit = GENERATE("sequenceMaxBytes", "sequenceMaxRuns");
+    auto config = makeDeviceConfig("Quota", "Normal");
+    config.set("PersistenceManager", limit, 0u);
+    SequenceModeDevice device("Quota", 55, config);
+    auto scheduler = schedulerFor(device);
+    auto persistence = persistenceFor(device);
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    device.addPostProcessingSequenceTarget("summary", [calls](auto, const auto&) {
+        ++*calls;
+        return STI::Utils::MetaData{};
+    });
+    auto source = makeSource();
+    auto plan = makeSequence(source);
+    plan->postProcessSequence({PostProcessTarget("Quota", "summary")});
+    auto id = scheduler->addSequence(plan, source).seqid;
+    auto shot = makeSequenceShot(*scheduler, device.getID(), source);
+    auto parse = scheduler->parse(shot, firstEntry(id));
+    REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Completed);
+    auto play = scheduler->play(parse.pid, source);
+    REQUIRE(play.status == EngineJobStatus::New);
+    scheduler->waitForSettlement(play.sid);
+    std::shared_ptr<PostProcessingManager> base;
+    REQUIRE(device.getPostProcessingManager(base));
+    auto manager = std::dynamic_pointer_cast<LocalPostProcessingManager>(base);
+    REQUIRE(manager);
+    for (int i = 0; i < 300 && !manager->sequenceOutcome(id, "sequence-1"); ++i)
+        std::this_thread::sleep_for(10ms);
+    auto message = manager->sequenceOutcome(id, "sequence-1");
+    REQUIRE(message);
+    std::shared_ptr<SequenceResult> result;
+    REQUIRE(persistence->getSequenceResult(id, result));
+    CHECK(result->outcomes.at(SequenceIndex(0, 0)).save == SequenceSave::Saved);
+    CHECK_FALSE(result->inputError().empty());
+    CHECK(message->status == PostProcessingStatus::Failed);
+    CHECK(message->errorMessage == result->inputError());
+    CHECK(*calls == 0);
+    CHECK(persistence->sequenceRetentionUsage().rejectedRuns == 1);
 }

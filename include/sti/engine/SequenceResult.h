@@ -10,6 +10,7 @@
 #include <sti/engine/ShotID.h>
 #include <memory>
 #include <map>
+#include <stdexcept>
 
 
 namespace STI
@@ -29,6 +30,20 @@ struct SequenceOutcome
 };
 
 
+class SequenceInputs;
+class SequenceRetention;
+class ShotResult;
+struct SequenceAccess;
+
+class ShotUnavailableError : public std::runtime_error
+{
+public:
+    ShotUnavailableError(const SequenceIndex& index, const std::string& reason)
+        : std::runtime_error(index.print() + " " + reason), index(index), reason(reason) {}
+    SequenceIndex index;
+    std::string reason;
+};
+
 class SequenceResult
 {
 public:
@@ -47,6 +62,10 @@ public:
     bool finalized = false;
     bool canceled = false;
 
+    std::shared_ptr<ShotResult> loadShot(const SequenceIndex& index) const;
+    [[nodiscard]] std::shared_ptr<SequenceInputs> retainInputs() const;
+    std::string inputError() const;
+
     std::shared_ptr<SequenceResult> copy() const;
 
     bool addShotResult(const SequenceIndex& index, const ShotID& shotID, const EngineJobStatus& shotStatus);
@@ -54,6 +73,10 @@ public:
 
     template<class Archive>
     void serialize(Archive& archive);
+
+private:
+    friend class SequenceRetention;
+    std::shared_ptr<SequenceAccess> access; // local only, excluded from archives
 };
 
 

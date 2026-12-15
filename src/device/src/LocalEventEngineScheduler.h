@@ -92,6 +92,7 @@ class Shot;
 class ShotResult;
 class LocalEventEngineJob;
 class SequenceJob;
+class SequenceInputs;
 struct SequenceOutcome;
 class EngineConflictPolicy;
 
@@ -225,6 +226,7 @@ private:
         std::shared_ptr<SequenceJob> retiredSequence;
         std::shared_ptr<SequenceResult> retiredLiveResult;
         std::shared_ptr<SequenceJob> finalized;
+        std::shared_ptr<SequenceInputs> inputs;
     };
     std::list<PendingUpdate> pendingUpdates;
     bool getSequenceIDForJob(const EngineJobID& jobID, SequenceID& seqid) const;

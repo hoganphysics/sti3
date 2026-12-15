@@ -16,6 +16,13 @@ using STI::Engine::SequenceResult;
 namespace py = pybind11;
 
 
+namespace {
+struct SequenceReader {
+    std::shared_ptr<STI::Engine::SequenceInputs> inputs;
+    void close() { inputs.reset(); }
+};
+}
+
 void init_SequenceResult(py::module& m)
 {
     using namespace STI::Engine;
@@ -37,7 +44,25 @@ void init_SequenceResult(py::module& m)
         .def_readonly("reason", &SequenceOutcome::reason)
         .def_readonly("saveReason", &SequenceOutcome::saveReason);
 
+    py::class_<SequenceReader>(m, "SequenceReader")
+        .def("close", &SequenceReader::close)
+        .def("__enter__", [](SequenceReader& self) -> SequenceReader& {
+            if (!self.inputs) throw std::runtime_error("Sequence reader closed");
+            return self;
+        }, py::return_value_policy::reference_internal)
+        .def("__exit__", [](SequenceReader& self, py::object, py::object, py::object) { self.close(); });
+    py::register_exception<STI::Engine::ShotUnavailableError>(m, "ShotUnavailableError", PyExc_RuntimeError);
     py::class_<SequenceResult, std::shared_ptr<SequenceResult>>(m, "SequenceResult")
+        .def("retainInputs", [](const SequenceResult& self) {
+            auto inputs = self.retainInputs();
+            if (!inputs) {
+                auto reason = self.inputError();
+                throw std::runtime_error(reason.empty() ? "Sequence inputs expired" : reason);
+            }
+            return SequenceReader{std::move(inputs)};
+        })
+        .def("loadShot", &SequenceResult::loadShot, py::arg("index"), py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("inputError", &SequenceResult::inputError)
         .def_readonly("seqid", &SequenceResult::seqid)
         .def_readonly("sequence", &SequenceResult::sequence)
         .def_readonly("status", &SequenceResult::status)
