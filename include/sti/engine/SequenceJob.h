@@ -20,6 +20,7 @@ namespace Engine
 
 class Sequence;
 class SequenceResult;
+struct SequenceOutcome;
 
 
 class SequenceJob
@@ -34,6 +35,12 @@ public:
     STI::Device::DeviceID jobOwner;
     
     EngineJobStatus getJobStatus();
+    // The owning scheduler serializes transitions with its job mutex.
+    bool accept(const EngineJobID& id);
+    void recordSave(const ShotID& id, const SequenceOutcome& outcome);
+    void settle(const EngineJobID& id, EngineJobStatus status, bool skipped = false);
+    bool finalize();
+    bool sealed() const { return submissionsClosed; }
     void close();
     void cancel();
     bool allShotsDone() const;
@@ -58,7 +65,10 @@ private:
     EngineJobStatus jobStatus;
     bool jobSubmitted;
 
-    void refreshJobStatus();
+    bool submissionsClosed = false;
+    std::set<EngineJobID> pending;
+    std::map<SequenceIndex, ParseID> parses;
+    void finishUnplayed();
 };
 
 

@@ -1814,3 +1814,115 @@ Use these examples as starting points for specific device features:
      - saving and loading channel and attribute state
    * - ``fileMeasurement``
      - storing file-oriented measurement data
+
+Local sequence completion
+-------------------------
+
+The scheduler that accepts a sequence emits one completed-list job update
+when the run is sealed and all accepted parse and play jobs have returned.
+Playback includes the owner's synchronous save attempt. Asynchronous shot
+analysis may still be running. A sequence status of ``Completed`` means
+the run has settled, even if every parse failed. Explicit cancellation
+ends with ``Canceled`` after outstanding work drains.
+
+Mixed ``getJobIDs`` sets group parses, plays and sequences in that order,
+using each type's ID order within its group. In normal mode the scheduler
+selects the next sequence by its oldest queued entry submission, breaking
+ties by job ID. Play priority still follows parse ID then play submission
+time. Use ``getJob`` for parse and play IDs and ``getSequenceResult`` for
+sequence results. While the parse is registered, playback and cancellation
+use its stored sequence entry even when given a ``ParseID`` reconstructed
+from its string. Reconstructing the ID does not reopen a closed sequence.
+
+Engine conflict policies can query the job lists during conflict and
+unload checks. A conflict check may run again if jobs change during the
+call. Return promptly so the scheduler can continue assigning work.
+
+* A fixed plan includes every submitted table entry, including repeats.
+  ``repeats`` counts extra runs and defaults to zero (one run). It is
+  metadata only. Supply each (index, repeat) row explicitly.
+  It finishes automatically when every row has a terminal outcome. If the
+  producer omits plays, call ``closeSequence`` to mark those rows skipped.
+* An open plan accepts additional entries until close or cancellation.
+  The first append to an empty plan uses index zero. Submit the intended
+  plays before closing. Closing rejects further submissions and lets queued
+  work finish. Canceling stops active work and cancels unstarted rows.
+* A parse job can be ``Running`` during dependency discovery. If canceled
+  before the engine starts parsing, the worker skips the device parser.
+  The scheduler waits for the worker to return and records ``Canceled``
+  with no shot save attempt. This also applies if you withdraw the parse
+  with ``cancelJob`` after the engine reaches ``Parsed`` while the job is
+  still ``Running``. Only that row is canceled. Earlier discovery or
+  parser errors remain failures. Withdrawing a queued or running parse
+  directly on a participating local device cancels the row without a shot
+  save, even if that device has already sent a successful parse message.
+  The owner waits for local workers to settle before allowing playback.
+* For each parse or play, local devices share the first error or cancellation.
+  If a target records an error before cancellation, the row keeps
+  ``ParseFailed`` or ``PlayFailed`` even when the completion message arrives
+  after cancellation. If cancellation comes first, a later target error
+  leaves the row ``Canceled``. The save outcome is recorded separately.
+* A play job can be ``Running`` while its engine is still ``Parsed``.
+  If cancellation wins before playback preparation, the worker returns
+  without running events or saving a shot. The row records ``Canceled``
+  and ``NotAttempted``, even if it already has a shot ID. Canceling only
+  the running play leaves the sequence itself uncanceled.
+  If cancellation interrupts playback, the worker waits for local
+  measurement collection to return before saving or finalizing. A canceled
+  run can still contain a successfully saved shot. The scheduler captures
+  shot configuration and root overrides before admission so shot getters
+  can query job and sequence status.
+  The scheduler delivers job updates in transition order outside the job
+  lock. A dispatcher can query job lists during delivery. The live lists
+  may already reflect a later transition. Queued and running updates carry
+  message counts from admission. Completed and archived updates include
+  the worker's final counts. The scheduler releases evicted jobs outside
+  its lock, so a shot destructor can query the completed list.
+* In the owner's local C++ process, fetch a fresh ``SequenceResult`` with
+  ``PersistenceManager::getSequenceResult`` after the update. Check
+  ``finalized``. The returned copy is independent of the cached snapshot.
+  Iterate ``outcomes`` in repeat then index order. Use that same key for
+  ``sequence->sequenceTable`` (scan overrides), ``status`` and optional
+  ``shots``. Each outcome records ``execution``, ``reason``, ``save`` and
+  ``saveReason``. Use a distinct full index for each play.
+
+If a queued play is canceled while parsing is still in progress, a parse
+failure takes precedence over the skipped play. A successful parse in that
+case leaves the row skipped. Canceling a sequence while a parse error is
+being saved preserves the failed row and its diagnostic. Aborting an
+active parse before it fails leaves that row canceled. The scheduler waits
+for the diagnostic write to return before finalizing. Saving an earlier
+live result cannot replace a cached final snapshot.
+
+For local sequence entries, stopping an engine can leave a target device
+parsing or collecting measurements. The owner waits for those local jobs
+to settle before saving the shot or publishing the final result. Remote
+devices retain their existing message timeouts. A target playback error
+can produce ``PlayFailed`` with ``Saved`` when the owner successfully
+writes a complete record of the failed shot. Withdrawing a queued or
+starting local target play before ``PlayReady`` wakes the owner and
+cancels that entry without canceling the sequence. An earlier playback
+error still takes precedence.
+
+If a local target cannot buffer its data, the owner still attempts its
+write. A successful write then reports ``Partial`` with the first target
+save failure in ``saveReason``. A failed owner write reports ``Failed``.
+Neither storage failure changes the playback outcome.
+
+The scheduler copies scan overrides at submission and on each final read,
+including values nested in vectors. Read local binary coordinates with
+``getBytes()``, ``length()`` and ``wordsize()``. The snapshot stores bytes
+without the original C++ pointer type. Image overrides and binary inputs
+requiring a stream fetch return ``Canceled`` on submission. An open scan
+retains its previous entries when an append is rejected.
+
+An assigned shot ID or a legacy sequence XML entry can exist before a shot
+write succeeds. ``Saved`` records a successful owner write with a complete
+device record. ``Partial`` indicates an incomplete record after a successful
+write. ``Failed`` reports a rejected or throwing save. ``NotAttempted``
+covers entries without a save. Always check shot retrieval separately.
+Repository eviction, missing files or unreachable devices can prevent a
+later read. Final snapshots are bounded by the local sequence buffer size.
+Legacy XML and remote transport do not carry this additional metadata.
+
+See ``examples/cpp/sequence/finalResult.cpp`` for a simulated canceled scan.

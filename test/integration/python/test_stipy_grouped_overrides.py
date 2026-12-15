@@ -76,3 +76,15 @@ def test_server_builds_independent_sequence_rows_from_file(
             times.append((root.var(LOAD) / MS, root.var("Imaging/imageTime") / MS))
         assert times == [(250, 260), (300, 310), (700, 710)]
         assert not entries[-1].overwritten
+
+
+def test_sequence_repeats_are_metadata(stipy_modules):
+    stipy, _ = stipy_modules
+    assert stipy.Sequence().repeats == 0
+    assert stipy.STIPySequence(_timing).repeats == 0
+    plan = stipy.STIPySequence(_timing, [{}])
+    assert plan.repeats == 0
+    for extra in (1, 0):
+        plan.repeats = extra
+        assert plan.repeats == extra
+        assert len(plan.sequenceTable) == 1

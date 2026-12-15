@@ -32,6 +32,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <future>
 #include <mutex>
 #include <memory>
 #include <set>
@@ -672,35 +673,110 @@ std::shared_ptr<STI::Engine::Shot> makeShot(LocalEventEngineScheduler& scheduler
 
 std::unique_ptr<Distributer<DeviceID, Device>> distributeDevices(std::initializer_list<std::shared_ptr<PartnerGeneratingDevice>> devices)
 {
+    // Distribution updates membership synchronously, but scheduler listeners
+    // are registered on the collection thread. Wait only for accepted peers.
+    struct Registered : STI::Utils::LocalCollectionListenerAdapter<DeviceID> {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::set<DeviceID> seen;
+        void add(const DeviceID& id) override
+        {
+            std::lock_guard lock(mutex);
+            seen.insert(id);
+            changed.notify_all();
+        }
+    };
+    std::vector<std::shared_ptr<Registered>> listeners;
+    for (auto& device : devices) {
+        listeners.push_back(std::make_shared<Registered>());
+        device->addCollectionListener(listeners.back());
+    }
     auto distributer = std::make_unique<Distributer<DeviceID, Device>>();
     for (auto& device : devices) {
         REQUIRE(distributer->add(device->getID(), device));
     }
+    auto listener = listeners.begin();
+    for (auto& device : devices) {
+        std::shared_ptr<DeviceCollection> collection;
+        device->getCollection(collection);
+        std::set<DeviceID> accepted;
+        collection->getIDs(accepted);
+        auto ready = *listener++;
+        std::unique_lock lock(ready->mutex);
+        REQUIRE(ready->changed.wait_for(lock, std::chrono::seconds(3), [&] {
+            return ready->seen == accepted;
+        }));
+    }
     return distributer;
+}
+
+std::unique_ptr<Distributer<DeviceID, Device>> distributeWithDelayedTarget(
+    const std::shared_ptr<PartnerGeneratingDevice>& server,
+    const std::shared_ptr<PartnerGeneratingDevice>& target)
+{
+    using namespace std::chrono_literals;
+    // The collection notifies listeners in registration order on another
+    // thread. The scheduler must be listening before the target can reply.
+    struct Ready : STI::Utils::LocalCollectionListenerAdapter<DeviceID> {
+        DeviceID target;
+        std::promise<void> entered, release, added;
+        void add(const DeviceID& id) override
+        {
+            if (id == target) added.set_value();
+            else {
+                entered.set_value();
+                release.get_future().wait_for(3s);
+            }
+        }
+    };
+    auto ready = std::make_shared<Ready>();
+    ready->target = target->getID();
+    server->addCollectionListener(ready);
+    auto added = ready->added.get_future();
+    auto earlier = std::make_shared<PartnerGeneratingDevice>("Earlier", 120, server->getID().getID());
+    auto distributer = distributeDevices({server});
+    SECTION("immediate distribution") {
+        REQUIRE(distributer->add(target->getID(), target));
+    }
+    SECTION("target notification queued behind an earlier device") {
+        REQUIRE(distributer->add(earlier->getID(), earlier));
+        REQUIRE(ready->entered.get_future().wait_for(3s) == std::future_status::ready);
+        REQUIRE(distributer->add(target->getID(), target));
+        CHECK(added.wait_for(0s) == std::future_status::timeout);
+        ready->release.set_value();
+    }
+    REQUIRE(added.wait_for(3s) == std::future_status::ready);
+    return distributer;
+}
+
+template<class ID>
+EngineJobStatus waitForTerminal(LocalEventEngineScheduler& scheduler, const ID& id, int polls)
+{
+    for (int i = 0; i < polls; ++i) {
+        auto status = scheduler.getStatus(id);
+        if (status == EngineJobStatus::Completed || status == EngineJobStatus::Canceled) {
+            return status;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    // Preserve the deadline result, but keep routing and both devices alive
+    // until the worker acknowledges cancellation on a failed assertion.
+    const auto status = scheduler.getStatus(id);
+    if (status == EngineJobStatus::Running || status == EngineJobStatus::New) {
+        scheduler.cancelJob(id);
+        scheduler.waitForSettlement(id);
+    }
+    return status;
 }
 
 EngineJobStatus waitForParseTerminal(LocalEventEngineScheduler& scheduler, const ParseID& pid)
 {
-    for (int i = 0; i < 200; ++i) {
-        auto status = scheduler.getStatus(pid);
-        if (status == EngineJobStatus::Completed || status == EngineJobStatus::Canceled) {
-            return status;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return scheduler.getStatus(pid);
+    return waitForTerminal(scheduler, pid, 200);
 }
 
 EngineJobStatus waitForShotTerminal(LocalEventEngineScheduler& scheduler, const ShotID& sid)
 {
-    for (int i = 0; i < 500; ++i) {
-        auto status = scheduler.getStatus(sid);
-        if (status == EngineJobStatus::Completed || status == EngineJobStatus::Canceled) {
-            return status;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return scheduler.getStatus(sid);
+    return waitForTerminal(scheduler, sid, 500);
 }
 
 std::size_t countParsingMessages(const std::vector<EngineParsingMessage>& messages, const std::string& name)
@@ -779,6 +855,23 @@ void requireConcreteParse(LocalEventEngineScheduler& scheduler, const ParseID& p
 }
 
 } // namespace
+
+TEST_CASE("MasterTrigger retains a stop before the arm wait", "[eventengine][sequence][startup]")
+{
+    DeviceID local("Local", "127.0.0.1", 200, "root");
+    MasterTrigger trigger(local);
+    std::vector<DeviceID> pending;
+    trigger.arm(std::vector<DeviceID>{});
+    trigger.arm(local);
+    trigger.stop();
+    trigger.ready(local);  // A late callback cannot restart the stopped play.
+    CHECK_FALSE(trigger.waitForArmFor(std::chrono::milliseconds(20), pending));
+    CHECK(pending.empty());
+
+    trigger.arm(std::vector<DeviceID>{local});
+    trigger.ready(local);
+    CHECK(trigger.waitForArmFor(std::chrono::milliseconds(20), pending));
+}
 
 TEST_CASE("MasterTrigger bounded arm wait reports pending devices")
 {
@@ -1122,7 +1215,7 @@ TEST_CASE("Server extends PlayComplete wait while owned target is verifiably sti
     CHECK(target->playCount == 1);
 }
 
-TEST_CASE("Server allows PlayComplete delivery after owned target reports Parsed")
+TEST_CASE("Server allows PlayComplete delivery after owned target reports Parsed", "[eventengine][playcomplete]")
 {
     auto serverConfig = makeFastPlaybackTimeoutConfig("ParsedBeforePlayCompleteServer");
     serverConfig.set("EngineManager", "PlayComplete Grace ms", 100);
@@ -1131,8 +1224,7 @@ TEST_CASE("Server allows PlayComplete delivery after owned target reports Parsed
     auto server = std::make_shared<PartnerGeneratingDevice>("ParsedBeforePlayCompleteServer", 118, "root", serverConfig);
     auto target = std::make_shared<PlayReadyStallDevice>("ParsedBeforePlayCompleteTarget", 119, server->getID().getID());
 
-    auto distributer = distributeDevices({server, target});
-
+    auto distributer = distributeWithDelayedTarget(server, target);
     auto scheduler = schedulerFor(*server);
     auto shot = makeShot(*scheduler, target->getID());
 
@@ -1215,7 +1307,7 @@ TEST_CASE("Server cancels play when owned target reports PlayReady but never arm
     auto server = std::make_shared<PartnerGeneratingDevice>("TriggerTimeoutServer", 94, "root", serverConfig);
     auto target = std::make_shared<PlayReadyStallDevice>("TriggerTimeoutTarget", 95, server->getID().getID());
 
-    auto distributer = distributeDevices({server, target});
+    auto distributer = distributeWithDelayedTarget(server, target);
 
     auto scheduler = schedulerFor(*server);
     auto shot = makeShot(*scheduler, target->getID());

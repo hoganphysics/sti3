@@ -28,6 +28,8 @@
 #include <sti/engine/ParseResult.h>
 #include <sti/engine/ParseID.h>
 #include <sti/engine/SequenceID.h>
+#include <sti/engine/Sequence.h>
+#include <sti/engine/ParsedVar.h>
 #include <sti/engine/ShotConfig.h>
 #include <sti/engine/ShotID.h>
 #include <sti/engine/ShotResult.h>
@@ -1029,4 +1031,24 @@ TEST_CASE("NetworkConvert: ParseResult and ShotResult carry jobOwner")
         tShotResult, shotRoundTrip));
     REQUIRE(shotRoundTrip != nullptr);
     checkDeviceID(shotRoundTrip->jobOwner, jobOwner);
+}
+
+TEST_CASE("Sequence conversion preserves extra repeats and explicit rows", "[network][convert][sequence]")
+{
+    using namespace STI::Engine;
+    using STI::TNetwork::TSequence;
+    for (unsigned extra : {0u, 1u}) {
+        auto plan = std::make_shared<Sequence>(SequenceType::Closed);
+        plan->repeats = extra;
+        plan->addEntry(SequenceIndex(3, 0), {});
+        TSequence wire;
+        REQUIRE(STI::Network::convert(plan, wire));
+        CHECK(wire.repeats == static_cast<long>(extra));
+        std::shared_ptr<Sequence> restored;
+        REQUIRE(STI::Network::convert(wire, restored));
+        REQUIRE(restored);
+        CHECK(restored->repeats == extra);
+        REQUIRE(restored->sequenceTable.size() == 1);
+        CHECK(restored->sequenceTable.count(SequenceIndex(3, 0)) == 1);
+    }
 }

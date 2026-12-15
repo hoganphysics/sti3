@@ -21,88 +21,136 @@ SequenceJob::SequenceJob(const EngineJobID& jobID, const STI::Device::DeviceID& 
 : jobID(jobID), jobOwner(jobOwner), jobStatus(EngineJobStatus::New), sequence(sequence), sequenceResult(sequenceResult)
 {
     jobSubmitted = false;
-}
-
-void SequenceJob::refreshJobStatus()
-{
-    if (sequenceResult != 0) {
-        // jobStatus = EngineJobStatus::New;
-
-        if (sequence->type == STI::Engine::SequenceType::Closed && 
-            sequenceResult->status.size() == sequence->sequenceTable.size() && allShotsDone()) {
-            //all shots are done
-            jobStatus = EngineJobStatus::Completed;
+    if (sequence && sequenceResult) {
+        for (const auto& [index, entry] : sequence->sequenceTable) {
+            sequenceResult->status.try_emplace(index, EngineJobStatus::New);
+            sequenceResult->outcomes.try_emplace(index);
         }
     }
+}
+
+bool SequenceJob::accept(const EngineJobID& id)
+{
+    if (submissionsClosed || !isMemberOfSequence(id) || sequenceResult->finalized) return false;
+    const auto& index = id.pid.sequenceEntryID.seqIndex;
+    if (!sequence->sequenceTable.contains(index)) return false;
+    auto& row = sequenceResult->outcomes[index];
+    if (row.execution != SequenceExecution::Pending) return false;
+    if (id.type == EventEngineJobType::Parse) {
+        if (!parses.emplace(index, id.pid).second) return false;
+    }
     else {
-        jobStatus = EngineJobStatus::NotFound;
+        auto parse = parses.find(index);
+        if (parse == parses.end() || !(parse->second == id.pid) ||
+            !sequenceResult->shots.emplace(index, id.sid).second) return false;
+    }
+    pending.insert(id);
+    markJobSubmitted();
+    return true;
+}
+
+void SequenceJob::recordSave(const ShotID& id, const SequenceOutcome& outcome)
+{
+    if (!pending.contains(EngineJobID(id))) return;
+    auto& row = sequenceResult->outcomes.at(id.parseID.sequenceEntryID.seqIndex);
+    if (row.save == SequenceSave::NotAttempted && row.saveReason.empty()) row = outcome;
+}
+
+void SequenceJob::settle(const EngineJobID& id, EngineJobStatus status, bool skipped)
+{
+    if (!pending.erase(id)) return;
+    const auto& index = id.pid.sequenceEntryID.seqIndex;
+    auto& row = sequenceResult->outcomes.at(index);
+    const bool parse = id.type == EventEngineJobType::Parse;
+    // A queued play can be withdrawn while its parser is still running.
+    // Let that parser supply the outcome first, including any diagnostic.
+    if (!parse && skipped && pending.contains(EngineJobID(id.pid))) return;
+    if (parse && status == EngineJobStatus::Completed) {
+        auto play = sequenceResult->shots.find(index);
+        skipped = play != sequenceResult->shots.end() && !pending.contains(EngineJobID(play->second));
+    }
+    if (row.execution == SequenceExecution::Pending && (!parse || skipped || status == EngineJobStatus::Canceled)) {
+        if (sequenceResult->canceled) {
+            row.execution = SequenceExecution::Canceled;
+            row.reason = "Sequence canceled";
+        }
+        else if (skipped) {
+            row.execution = SequenceExecution::Skipped;
+            row.reason = "Job canceled before execution";
+        }
+        else if (status == EngineJobStatus::Canceled) {
+            row.execution = parse ? SequenceExecution::ParseFailed : SequenceExecution::PlayFailed;
+            if (row.reason.empty()) row.reason = parse ? "Parse failed" : "Playback failed";
+        }
+        else {
+            row.execution = SequenceExecution::Completed;
+        }
+    }
+    if (row.execution != SequenceExecution::Pending) {
+        sequenceResult->status[index] = row.execution == SequenceExecution::Completed
+            ? EngineJobStatus::Completed : EngineJobStatus::Canceled;
+        if (row.save == SequenceSave::NotAttempted && row.saveReason.empty()) {
+            row.saveReason = "No shot save attempted";
+        }
+    }
+    if (submissionsClosed && pending.empty()) finishUnplayed();
+}
+
+void SequenceJob::finishUnplayed()
+{
+    for (auto& [index, row] : sequenceResult->outcomes) {
+        if (row.execution != SequenceExecution::Pending) continue;
+        row.execution = sequenceResult->canceled ? SequenceExecution::Canceled : SequenceExecution::Skipped;
+        row.reason = sequenceResult->canceled ? "Sequence canceled" : "Closed without playback";
+        row.saveReason = "No shot save attempted";
+        sequenceResult->status[index] = EngineJobStatus::Canceled;
     }
 }
 
 bool SequenceJob::allShotsDone() const
 {
-    for (const auto& entry : sequence->sequenceTable) {
-        if (sequenceResult->status.count(entry.first) == 0 || 
-            sequenceResult->status.at(entry.first) == EngineJobStatus::New || 
-            sequenceResult->status.at(entry.first) == EngineJobStatus::Running ||
-            sequenceResult->status.at(entry.first) == EngineJobStatus::Deferred) {
-            return false; //not all shots are done
-        }
+    if (!pending.empty()) return false;
+    for (const auto& [index, entry] : sequence->sequenceTable) {
+        auto it = sequenceResult->status.find(index);
+        if (it == sequenceResult->status.end() ||
+            (it->second != EngineJobStatus::Completed && it->second != EngineJobStatus::Canceled)) return false;
     }
-    return true; //all shots are done
+    return true;
+}
+
+bool SequenceJob::finalize()
+{
+    if (!sequenceResult || sequenceResult->finalized ||
+        sequence->type != SequenceType::Closed || !allShotsDone()) return false;
+    sequenceResult->finalized = true;
+    submissionsClosed = true;
+    jobStatus = sequenceResult->canceled ? EngineJobStatus::Canceled : EngineJobStatus::Completed;
+    return true;
 }
 
 EngineJobStatus SequenceJob::getJobStatus()
 {
-    refreshJobStatus();
-    return jobStatus;
+    return sequenceResult ? jobStatus : EngineJobStatus::NotFound;
 }
 
-bool SequenceJob::isDone() 
+bool SequenceJob::isDone()
 {
-    refreshJobStatus();
-
-    return jobStatus != EngineJobStatus::New && 
-           jobStatus != EngineJobStatus::Running && 
-           jobStatus != EngineJobStatus::Deferred;
+    return sequenceResult && sequenceResult->finalized;
 }
 
 void SequenceJob::close()
 {
-    if (sequence != 0) {
-        if (sequence->type == STI::Engine::SequenceType::Open) {
-            jobStatus = EngineJobStatus::Completed;
-        }
-        sequence->type = STI::Engine::SequenceType::Closed;
-    }
-    refreshJobStatus();
+    if (isDone()) return;
+    submissionsClosed = true;
+    sequence->type = SequenceType::Closed;
+    if (pending.empty()) finishUnplayed();
 }
 
 void SequenceJob::cancel()
 {
-    if (sequence != 0) {
-        sequence->type = STI::Engine::SequenceType::Closed; //close the sequence
-    }
-
-    for (auto& entry : sequence->sequenceTable) {
-        
-        auto it = sequenceResult->status.find(entry.first);
-        
-        if (it != sequenceResult->status.end()) {
-            //if the shot is not completed, set it to canceled
-
-            if (it->second == EngineJobStatus::New || 
-                it->second == EngineJobStatus::Running ||
-                it->second == EngineJobStatus::Deferred) {
-
-                sequenceResult->status[entry.first] = EngineJobStatus::Canceled;
-            }
-        }
-        else {
-            //not found; add a canceled status
-            sequenceResult->status[entry.first] = EngineJobStatus::Canceled;
-        }
-    }
+    if (isDone() || sequenceResult->canceled) return;
+    sequenceResult->canceled = true;
+    close();
 }
 
 bool SequenceJob::hasPriority(const std::set<EngineJobID>& jobsIDs)

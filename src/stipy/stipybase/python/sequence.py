@@ -66,7 +66,6 @@ def getAllOverwrittenVars(eventGroup: RawEventGroup):
 
 class STIPySequence(Sequence):
     def __init__(self, shotmaker, varsTable = None, description: str = ""):
-        self.repeats = 0
         self.shotmaker = shotmaker
         self.basegroup = RawEventGroup()
 

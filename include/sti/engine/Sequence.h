@@ -55,7 +55,7 @@ public:
     ShotConfig shotConfig;  //shot config for this sequence
 
     std::map<SequenceIndex, SequenceEntry> sequenceTable;
-    unsigned repeats;
+    unsigned repeats = 0;  // Extra repeats. The table already contains every planned row.
     SequenceType type;
 
     // bool next(SequenceEntry& entry);

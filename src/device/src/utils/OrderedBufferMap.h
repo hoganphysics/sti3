@@ -60,7 +60,7 @@ public:
 	void getValues(const std::set<Key>& keys, std::vector<T>& values) const;
 	bool add(const Key& key, T item);
 	bool remove(const Key& key);
-	bool addAndRemove(const Key& key, T newItem, T& oldItem);
+	bool addAndRemove(const Key& key, T newItem, T& oldItem, Key* oldKey = nullptr);
 
 	void clear();
 
@@ -176,7 +176,7 @@ bool STI::Utils::OrderedBufferMap<Key, T>::add(const Key& key, T item)
 }
 
 template<class Key, class T>
-bool STI::Utils::OrderedBufferMap<Key, T>::addAndRemove(const Key& key, T newItem, T& oldItem)
+bool STI::Utils::OrderedBufferMap<Key, T>::addAndRemove(const Key& key, T newItem, T& oldItem, Key* oldKey)
 {
 	std::unique_lock<std::mutex> writeLock(dequeMutex);
 
@@ -191,6 +191,7 @@ bool STI::Utils::OrderedBufferMap<Key, T>::addAndRemove(const Key& key, T newIte
 
 		auto lastKey = buffer_keys.back();
 		oldItemValid = buffer.get(lastKey, oldItem);
+		if (oldItemValid && oldKey) *oldKey = lastKey;
 	}
 
 	trimToSize();
