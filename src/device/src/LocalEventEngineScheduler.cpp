@@ -103,6 +103,34 @@ std::map<std::string, unsigned> LocalEventEngineScheduler::playMessageIDs;
 
 namespace {
 
+void collectAnalysis(const std::shared_ptr<STI::Engine::RawEventGroup>& group,
+                     std::vector<STI::Engine::SequenceAnalysis>& declarations)
+{
+    if (!group) return;
+    const auto& requests = group->sequenceAnalysis;
+    declarations.insert(declarations.end(), requests.begin(), requests.end());
+    for (const auto& child : group->getSubgroups()) collectAnalysis(child, declarations);
+}
+
+void mergeAnalysis(std::vector<STI::Engine::SequenceInvocation>& registry,
+                   const std::vector<STI::Engine::SequenceAnalysis>& declarations,
+                   const std::string& source)
+{
+    for (const auto& request : declarations) {
+        auto existing = std::find_if(registry.begin(), registry.end(), [&](const auto& item) {
+            return request.key ? item.request.key == request.key : item.request == request;
+        });
+        if (existing == registry.end()) {
+            registry.push_back({request, "sequence-" + std::to_string(registry.size() + 1), source, {}});
+        }
+        else if (existing->request != request && existing->error.empty()) {
+            existing->error = "Conflicting sequence key '" + *request.key + "' at " +
+                              existing->source + " and " + source;
+            if (source == "submission") throw std::invalid_argument(existing->error);
+        }
+    }
+}
+
 void collectOverrides(const std::shared_ptr<STI::Engine::RawEventGroup>& group,
                       std::set<STI::Engine::ParsedVar>& overrides)
 {
@@ -728,6 +756,59 @@ std::vector<STI::Engine::PostProcessAdmission> LocalEventEngineScheduler::distri
 // }
 
 
+// Name lookup and device calls always run outside jobMutex. Sequence targets
+// need not participate in the last shot's dependency tree.
+void LocalEventEngineScheduler::resolveAnalysis(std::vector<SequenceAnalysis>& requests) const
+{
+    if (requests.empty()) return;
+    std::set<DeviceID> devices;
+    std::shared_ptr<STI::Device::DeviceCollection> collection;
+    localDevice->getCollection(collection);
+    if (collection) collection->getIDs(devices);
+    devices.insert(localDeviceID);
+    auto resolve = [&](PostProcessTarget& target) {
+        if (!target.isAbstract()) return;
+        const DeviceID* match = nullptr;
+        for (const auto& id : devices) {
+            if (id.getName() != target.device().name()) continue;
+            if (match) return; // ambiguous
+            match = &id;
+        }
+        if (match) target = PostProcessTarget(RawEventTargetDevice(*match), target.name());
+    };
+    for (auto& request : requests) {
+        resolve(request.target);
+        if (request.collect) resolve(*request.collect);
+    }
+}
+
+void LocalEventEngineScheduler::dispatchAnalysis(const SequenceJob& job) const
+{
+    using namespace STI::Device;
+    auto origin = std::dynamic_pointer_cast<LocalPostProcessingManager>(analysisOrigin.lock());
+    for (auto invocation : job.analysis) {
+        auto destination = origin;
+        const auto& target = invocation.request.target.device();
+        if (target.isAbstract()) {
+            if (invocation.error.empty()) invocation.error = "Missing or ambiguous device " + target.name();
+        }
+        else if (target.deviceID() != localDeviceID) {
+            auto collection = analysisDevices.lock();
+            std::shared_ptr<STI::Device::Device> device;
+            std::shared_ptr<PostProcessingManager> manager;
+            if (collection && collection->get(target.deviceID(), device) &&
+                std::dynamic_pointer_cast<LocalDevice>(device) && device->getPostProcessingManager(manager))
+                destination = std::dynamic_pointer_cast<LocalPostProcessingManager>(manager);
+            else destination.reset();
+            if (!destination) {
+                destination = origin;
+                if (invocation.error.empty()) invocation.error = "Sequence target device unavailable locally";
+            }
+        }
+        if (destination) destination->enqueueSequence(job.sequenceResult, localDeviceID, invocation);
+    }
+}
+
 AddSequenceStatus LocalEventEngineScheduler::addSequence(const std::shared_ptr<Sequence>& sequence, const EngineJobSourceID& source)
 {
     AddSequenceStatus addSequenceStatus;
@@ -748,6 +829,18 @@ AddSequenceStatus LocalEventEngineScheduler::addSequence(const std::shared_ptr<S
         addSequenceStatus.status = EngineJobStatus::Canceled;
         return addSequenceStatus;
     }
+    std::call_once(analysisInitialized, [this] {
+        std::shared_ptr<STI::Device::PostProcessingManager> manager;
+        std::shared_ptr<STI::Device::DeviceCollection> collection;
+        localDevice->getPostProcessingManager(manager);
+        localDevice->getCollection(collection);
+        analysisOrigin = manager;
+        analysisDevices = collection;
+    });
+    auto declarations = sequence->sequenceAnalysis;
+    resolveAnalysis(declarations);
+    std::vector<SequenceInvocation> analysis;
+    mergeAnalysis(analysis, declarations, "submission");
     result->sequence->shotConfig.shotType = ShotType::Sequence;
     result->sequence->shotConfig.jobSourceID = source;
     if (persistenceManager) {
@@ -760,6 +853,7 @@ AddSequenceStatus LocalEventEngineScheduler::addSequence(const std::shared_ptr<S
     jobID.type = EventEngineJobType::Sequence;
 
     auto job = std::make_shared<SequenceJob>(jobID, localDeviceID, result->sequence, result);
+    job->analysis = std::move(analysis);
     addSequenceJob(job);
 
     return addSequenceStatus;
@@ -844,6 +938,8 @@ ParseJobStatus LocalEventEngineScheduler::submitEntry(const std::shared_ptr<Shot
     std::set<ParsedVar> overrides;
     collectOverrides(root, overrides);
     ShotMetadata metadata{shot->getShotConfig(), {}};
+    collectAnalysis(root, metadata.declarations);
+    resolveAnalysis(metadata.declarations);
     if (root) metadata.overrides = root->getOverwrittenVars();
     auto source = metadata.config.jobSourceID;
 
@@ -1200,6 +1296,9 @@ void LocalEventEngineScheduler::finishJob(const EngineJobID& key, EngineJobStatu
         if (withdrawn) status = EngineJobStatus::Canceled;
         if (getActiveSequenceJob(entry.seqID, owner)) {
             if (owner->sequenceResult->canceled) status = EngineJobStatus::Canceled;
+            if (status == EngineJobStatus::Completed)
+                mergeAnalysis(owner->analysis, metadata.declarations, "timing " + entry.seqIndex.print());
+            metadata.declarations.clear();
 
             auto& row = owner->sequenceResult->outcomes.at(entry.seqIndex);
             if (status == EngineJobStatus::Canceled && row.execution == SequenceExecution::Pending) {
@@ -1356,6 +1455,7 @@ void LocalEventEngineScheduler::completeSequenceJob(const std::shared_ptr<Sequen
     auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
     message->toCompleteList(job);
     pendingUpdates.push_back({std::move(message), {}, std::move(retired), std::move(live)});
+    if (!job->analysis.empty()) pendingUpdates.back().finalized = job;
     jobCondition.notify_all();
 }
 
@@ -1482,6 +1582,7 @@ void LocalEventEngineScheduler::assignJobs()
                 pendingUpdates.pop_front();
                 jobLock.unlock();
                 if (update.terminalJob) markTerminal(*update.terminalJob, update.message->jobStatus);
+                if (update.finalized) dispatchAnalysis(*update.finalized);
                 sendMessage(update.message);
             } // release the message and any evicted jobs before relocking
             jobLock.lock();

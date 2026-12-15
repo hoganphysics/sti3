@@ -19,6 +19,7 @@ enum class DeviceMessageType {
 	EngineParser,
 	EngineStatus,
 	PostProcessingComplete,
+	SequencePostProcessingComplete,
 	Unknown };
 
 //Adding a new DeviceMessageType:

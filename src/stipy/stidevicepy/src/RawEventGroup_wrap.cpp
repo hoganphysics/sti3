@@ -1,3 +1,4 @@
+#include "SequenceAnalysisPy.h"
 #include <sti/engine/RawEventGroup.h>
 
 #include <sti/fwd/RawEvent_fwd.h>
@@ -158,6 +159,8 @@ void init_RawEventGroup(py::module& m)
                 self.addEvent(target, time, mixedValue, RawEventType::Measurement, stackTrace);
             }, py::arg("target"), py::arg("time"), py::arg("value"), py::arg("stackTrace"))
 
+        .def("postProcessSequence", &STI::Python::declareSequenceAnalysis<RawEventGroup>,
+             py::arg("target"), py::arg("options") = py::none(), py::kw_only(), py::arg("key") = py::none())
         .def("_addPostProcessRequest", //name overriden to 'postProcess' in python
             [](RawEventGroup& self, const STI::Engine::PostProcessTarget& target,
                 const py::dict& options, const StackTrace& stackTrace, const std::string& key) {

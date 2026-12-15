@@ -549,6 +549,12 @@ void LocalDevice::addTask(const std::shared_ptr<STI::Utils::Task>& task)
 	}
 }
 
+STI::Device::PostProcessingTargetBuilder LocalDevice::addPostProcessingSequenceTarget(
+    const std::string& name, SequenceProcessingFunction function, const std::string& description)
+{
+    return localPostProcessingManager->addPostProcessingSequenceTarget(name, std::move(function), description);
+}
+
 STI::Device::PostProcessingTargetBuilder LocalDevice::addPostProcessingTarget(const std::string& name,
 	PostProcessingFunction function, const std::string& description)
 {

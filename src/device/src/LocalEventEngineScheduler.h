@@ -207,6 +207,7 @@ private:
         EngineJobStatus status = EngineJobStatus::New;
         EngineParsingMessageCount parsing;
         EnginePlayingMessageCount playing;
+        std::vector<SequenceAnalysis> declarations;
     };
     static ShotMetadata readMetadata(const std::shared_ptr<Shot>& shot);
     void enqueueJob(const EngineJobID& id, const std::shared_ptr<EventEngineJob>& job, ShotMetadata metadata);
@@ -223,6 +224,7 @@ private:
         std::shared_ptr<EventEngineJob> terminalJob;
         std::shared_ptr<SequenceJob> retiredSequence;
         std::shared_ptr<SequenceResult> retiredLiveResult;
+        std::shared_ptr<SequenceJob> finalized;
     };
     std::list<PendingUpdate> pendingUpdates;
     bool getSequenceIDForJob(const EngineJobID& jobID, SequenceID& seqid) const;
@@ -230,6 +232,13 @@ private:
     bool getSequenceJob(const SequenceID& seqid, std::shared_ptr<SequenceJob>& job) const;
     bool getSequenceJobForQueuedJob(const EngineJobID& queuedJobID, std::shared_ptr<SequenceJob>& job) const;
     void promoteSequenceJob(const std::shared_ptr<SequenceJob>& job);
+    // Final notifications may drain during teardown. Do not dereference
+    // the non-owning device pointer from the pending update queue.
+    std::once_flag analysisInitialized;
+    std::weak_ptr<STI::Device::PostProcessingManager> analysisOrigin;
+    std::weak_ptr<STI::Device::DeviceCollection> analysisDevices;
+    void resolveAnalysis(std::vector<SequenceAnalysis>& requests) const;
+    void dispatchAnalysis(const SequenceJob& job) const;
     void completeSequenceJob(const std::shared_ptr<SequenceJob>& job);
     void updateSequenceJobStatus(const EngineJobID& jobID, EngineJobStatus status, bool skipped = false);
 

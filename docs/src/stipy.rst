@@ -920,3 +920,79 @@ shot:
 
 ``request.options()`` returns the options dictionary supplied at the
 ``postProcess()`` call site.
+
+
+Local end-of-sequence analysis
+++++++++++++++++++++++++++++++
+
+Register a separate target on a local device. A sequence can run this callback
+without requesting any per-shot analysis. For example, an image mean can be
+computed per shot while an independent final callback counts saved points.
+
+.. code-block:: py
+
+    def summary(sequence, options, rows):
+        assert rows is None
+        saved = sum(row.save == SequenceSave.Saved for row in sequence.outcomes.values())
+        return {options["label"]: saved}
+
+    device.addPostProcessingSequenceTarget("summary", summary).addOption("label")
+    print(device.getPostProcessingSequenceTargets())
+
+    target = postTarget("Analysis", "summary")
+    plan = makesequence("scan.py", [{"x": x} for x in (-1, 0, 1)])
+    plan.postProcessSequence(target, {"label": "saved"})
+
+Attach the request before submitting the plan to the local scheduler. This
+works even for an empty plan or when every parse fails. Alternatively, include
+the following in the timing file. A successful sequence entry parse registers
+it for the whole run. A standalone shot ignores it before resolving the target
+and runs ordinary ``postProcess`` requests as usual.
+
+.. code-block:: py
+
+    postProcessSequence(postTarget("Analysis", "summary"), {"label": "saved"})
+
+The two declarations together produce one invocation. A unique local device
+name resolves against the owner and its collection. A concrete device ID can
+disambiguate names. Requests with different targets or options run separately.
+Options are dictionaries with string keys and values made of strings, booleans,
+signed 64-bit integers, finite floats, ``None``, lists and nested dictionaries.
+Dictionary order is immaterial. List order and value types matter.
+
+Use ``key="left"`` and ``key="right"`` for two otherwise identical calls.
+Identical declarations with the same key collapse. Incompatible reuse in
+the submitted plan raises ``ValueError``. If a later parse reveals a conflict,
+that key receives one failed completion with the entry index. Playback and
+other requests continue.
+
+After a closed sequence settles, including save attempts, each callback gets
+its own snapshot of the finalized ``SequenceResult``. Use ``seqid``, ``canceled``,
+``sequence.sequenceTable``, ``outcomes`` and ``shots``. Join by ``SequenceIndex``
+including the repeat. Canceled and partial runs may lack shot IDs. A shot ID
+alone does not guarantee readable files. This local end-only API does not
+load shots, collect per-shot results or transport requests over CORBA.
+
+Final callbacks run serially on a separate worker and may overlap arbitrary
+per-shot callbacks. Synchronize shared state. Return a dictionary with string keys.
+Values can be ``None``, booleans, signed 32-bit integers (−2,147,483,648 through
+2,147,483,647), Python floats, strings or lists of these values. Lists may
+nest up to 64 levels. Tuples are published as lists. An out-of-range integer,
+a nested dictionary or another unsupported value fails that request with an
+error and an empty result dictionary. Other requests continue.
+
+Subscribe before submission on the analysis device.
+
+.. code-block:: py
+
+    device.getMessageReceiver().addListener(
+        DeviceMessageType.SequencePostProcessingComplete, device.getID(), "summary", handler)
+
+The message includes ``owner``, ``seqid``, ``targetDevice``, ``targetName``, ``key``,
+``requestId``, ``status`` and ``results`` or ``errorMessage``. Missing devices are
+reported on the owner. Delivery duplicates are suppressed while pending and
+for the latest 4,096 completed sequence requests per manager. There are no
+automatic retries.
+
+Run ``python examples/python/postProcess/sequence.py`` to simulate three points
+locally. The example prints a single dictionary with ``points`` equal to three.

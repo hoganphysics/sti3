@@ -1,6 +1,7 @@
 #ifndef STI_ENGINE_SEQUENCEJOB_H
 #define STI_ENGINE_SEQUENCEJOB_H
 
+#include <sti/engine/SequenceAnalysis.h>
 #include <sti/device/DeviceID.h>
 #include <sti/engine/SequenceID.h>
 #include <sti/engine/EngineID.h>
@@ -51,6 +52,8 @@ public:
 
     std::shared_ptr<Sequence> sequence;
     std::shared_ptr<SequenceResult> sequenceResult;
+
+    std::vector<SequenceInvocation> analysis;
 
     STI::Utils::TimeStamp lastJobTimestamp;
     

@@ -27,6 +27,19 @@ using STI::Device::MonitorStatusUpdateMessage;
 using STI::Device::TaskUpdateMessage;
 using STI::Python::MixedValuePy;
 
+// MixedValuePy normally exposes vector elements as wrappers. Final callbacks
+// return plain Python containers, so unpack their elements recursively.
+static py::object sequenceResultObject(const STI::Utils::MixedValue& value)
+{
+    if (value.getType() != STI::Utils::MixedValueType::Vector)
+        return MixedValuePy::convertValue(value);
+
+    py::list result;
+    for (const auto& element : value.getVector())
+        result.append(sequenceResultObject(element));
+    return result;
+}
+
 void init_DeviceMessage(py::module& m) 
 {
 
@@ -44,6 +57,7 @@ void init_DeviceMessage(py::module& m)
         .value("EngineScheduler", DeviceMessageType::EngineScheduler)
         .value("EngineParser", DeviceMessageType::EngineParser)
         .value("EngineStatus", DeviceMessageType::EngineStatus)
+        .value("SequencePostProcessingComplete", DeviceMessageType::SequencePostProcessingComplete)
         .value("Unknown", DeviceMessageType::Unknown)
         ;
 
@@ -66,6 +80,27 @@ void init_DeviceMessage(py::module& m)
                     + ", source=" + mess.sourceID().getID() + ">";
             })
         ;
+
+    using Final = STI::Device::SequencePostProcessingCompleteMessage;
+    using Status = STI::Device::PostProcessingStatus;
+    py::enum_<Status>(m, "PostProcessingStatus")
+        .value("Success", Status::Success)
+        .value("Failed", Status::Failed);
+    py::class_<Final, DeviceMessage, std::shared_ptr<Final>>(m, "SequencePostProcessingCompleteMessage")
+        .def_readonly("seqid", &Final::seqid)
+        .def_readonly("owner", &Final::owner)
+        .def_readonly("targetDevice", &Final::targetDevice)
+        .def_readonly("targetName", &Final::targetName)
+        .def_readonly("requestId", &Final::requestId)
+        .def_readonly("key", &Final::key)
+        .def_readonly("status", &Final::status)
+        .def_readonly("errorMessage", &Final::errorMessage)
+        .def_property_readonly("results", [](const Final& message) {
+            py::dict result;
+            for (const auto& key : message.results.keys())
+                result[py::str(key)] = sequenceResultObject(message.results.getMetaData(key));
+            return result;
+        });
 
     py::class_<RefreshDeviceMessage, DeviceMessage, std::shared_ptr<RefreshDeviceMessage>>(m, "RefreshDeviceMessage")
         .def(py::init<const STI::Device::DeviceID&>(), py::arg("source"))

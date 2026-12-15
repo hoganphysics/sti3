@@ -99,7 +99,12 @@ LocalDevicePy::LocalDevicePy(const std::string& name, const std::string& address
 LocalDevicePy::~LocalDevicePy()
 {
     if (device != 0) {
-        device->disable();
+        // Joining the final worker may require it to reacquire the GIL.
+        if (PyGILState_Check()) {
+            py::gil_scoped_release release;
+            device->disable();
+        }
+        else device->disable();
     }
 }
 

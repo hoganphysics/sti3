@@ -1,6 +1,7 @@
 #ifndef STI_DEVICE_POSTPROCESSINGMANAGER_H
 #define STI_DEVICE_POSTPROCESSINGMANAGER_H
 
+#include <sti/engine/SequenceAnalysis.h>
 #include <sti/engine/PostProcessIdentity.h>
 #include <sti/engine/ShotID.h>
 #include <sti/device/DeviceID.h>
@@ -17,6 +18,7 @@ namespace STI
 namespace Engine
 {
 class ShotResult;
+class SequenceResult;
 }
 
 namespace Device
@@ -30,6 +32,9 @@ namespace Device
 using PostProcessingFunction =
     std::function<STI::Utils::MetaData(const std::shared_ptr<STI::Engine::ShotResult>&, const STI::Utils::MetaData&)>;
 
+
+using SequenceProcessingFunction = std::function<STI::Utils::MetaData(
+    const std::shared_ptr<STI::Engine::SequenceResult>&, const STI::Engine::AnalysisValue::Map&)>;
 
 //Author-supplied hint describing one option a target accepts in its postProcess()
 //options payload. These are documentation only -- they are not validated against
@@ -93,6 +98,7 @@ public:
 
     //Discovery (interactive sessions, frontend).
     virtual std::vector<PostProcessingTargetInfo> getPostProcessingTargets() const = 0;
+    virtual std::vector<PostProcessingTargetInfo> getPostProcessingSequenceTargets() const { return {}; }
 
     //Entry point called when a shot is ready for processing. Enqueues and returns
     //immediately; returns false if `name` is not a registered target on this

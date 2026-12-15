@@ -709,6 +709,25 @@ public:
 enum class PostProcessingStatus { Success, Failed };
 
 
+class SequencePostProcessingCompleteMessage : public DeviceMessage
+{
+public:
+    explicit SequencePostProcessingCompleteMessage(const DeviceTrace& trace)
+        : DeviceMessage(trace, getMessageClassType()) {}
+
+    static DeviceMessageType getMessageClassType() { return DeviceMessageType::SequencePostProcessingComplete; }
+
+    STI::Engine::SequenceID seqid;
+    DeviceID owner;
+    DeviceID targetDevice;
+    std::string targetName;
+    std::string requestId;
+    std::optional<std::string> key;
+    PostProcessingStatus status = PostProcessingStatus::Failed;
+    STI::Utils::MetaData results;
+    std::string errorMessage;
+};
+
 //Broadcast (pub-sub) when a post-processing target finishes running. Interested
 //devices subscribe via addFilter<PostProcessingCompleteMessage> and import the
 //results. See docs/notes/postProcess.md, decision 3.

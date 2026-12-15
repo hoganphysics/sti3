@@ -60,6 +60,7 @@ public:
     std::shared_ptr<STI::Device::LogManager> getLogManager();
     std::shared_ptr<STI::Device::VersionManager> getVersionManager();
 
+    std::vector<STI::Device::PostProcessingTargetInfo> getPostProcessingSequenceTargets();
     std::vector<STI::Device::PostProcessingTargetInfo> getPostProcessingTargets();
 
     bool write(short channel, const MixedValuePy& value);

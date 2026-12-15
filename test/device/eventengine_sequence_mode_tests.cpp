@@ -1,3 +1,4 @@
+#include "LocalPostProcessingManager.h"
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -2513,4 +2514,164 @@ TEST_CASE("Mixed cancellation retires queued playback before releasing idle sequ
         CHECK(device.event->plays == 1);
     }
     CHECK(observer->finals == 1);
+}
+
+// Local sequence analysis shares the simulated scheduler and shot fixtures above.
+TEST_CASE("Sequence analysis merges accepted parses and submission once after saves", "[eventengine][sequenceanalysis]")
+{
+    using namespace STI::Engine;
+    using namespace STI::Device;
+    using namespace std::chrono_literals;
+    auto count = std::make_shared<std::atomic<int>>(0);
+    auto shots = std::make_shared<std::atomic<int>>(0);
+    SequenceModeDevice device("Summary", 51, "Normal");
+    auto scheduler = schedulerFor(device);
+    auto source = makeSource();
+    auto plan = makeSequence(source);
+    plan->addEntry(SequenceIndex(1, 0), {});
+    plan->addEntry(SequenceIndex(0, 1), {});
+    SequenceAnalysis request{PostProcessTarget("Summary", "sum")};
+    plan->postProcessSequence(request);
+    auto result = std::make_shared<std::promise<std::shared_ptr<SequenceResult>>>();
+    auto ready = result->get_future();
+    device.addPostProcessingTarget("sum", [shots](auto, const auto&) {
+        ++*shots;
+        return STI::Utils::MetaData{};
+    });
+    device.addPostProcessingSequenceTarget("sum", [count, result](auto snapshot, const auto&) {
+        if (++*count == 1) result->set_value(snapshot);
+        STI::Utils::MetaData data;
+        data.addMetaData("points", 3);
+        return data;
+    });
+    std::shared_ptr<DeviceMessageReceiver> receiver;
+    REQUIRE(device.getMessageReceiver(receiver));
+    using Message = SequencePostProcessingCompleteMessage;
+    auto completion = std::make_shared<std::promise<std::shared_ptr<Message>>>();
+    auto delivered = completion->get_future();
+    receiver->addListener<Message>(device.getID(), "final", [completion](const std::shared_ptr<Message>& msg) {
+        completion->set_value(msg);
+    });
+
+    auto id = scheduler->addSequence(plan, source).seqid;
+    request.target = PostProcessTarget(RawEventTargetDevice(device.getID()), "sum");
+    for (auto& [index, row] : plan->sequenceTable) {
+        CHECK(*count == 0);
+        auto shot = makeSequenceShot(*scheduler, device.getID(), source);
+        std::shared_ptr<RawEventGroup> group;
+        shot->getRootEventGroup(group);
+        group->postProcessSequence(request);
+        auto parse = scheduler->parse(shot, SequenceEntryID(id, index));
+        REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Completed);
+        auto play = scheduler->play(parse.pid, source);
+        REQUIRE(play.status == EngineJobStatus::New);
+        scheduler->waitForSettlement(play.sid);
+    }
+    REQUIRE(ready.wait_for(3s) == std::future_status::ready);
+    auto snapshot = ready.get();
+    CHECK(snapshot->finalized);
+    CHECK(snapshot->seqid == id);
+    CHECK(snapshot->shots.size() == 3);
+    for (auto& [index, row] : snapshot->outcomes) {
+        CHECK(row.execution == SequenceExecution::Completed);
+        CHECK(row.save == SequenceSave::Saved);
+    }
+    REQUIRE(delivered.wait_for(3s) == std::future_status::ready);
+    auto message = delivered.get();
+    CHECK(message->seqid == id);
+    CHECK(message->owner == device.getID());
+    CHECK(message->targetName == "sum");
+    CHECK(message->status == PostProcessingStatus::Success);
+    CHECK(message->results.contains("points"));
+    std::shared_ptr<PostProcessingManager> base;
+    REQUIRE(device.getPostProcessingManager(base));
+    auto manager = std::dynamic_pointer_cast<LocalPostProcessingManager>(base);
+    REQUIRE(manager);
+    manager->enqueueSequence(snapshot, device.getID(), {request, message->requestId});
+    scheduler->closeSequence(id);
+    manager->stop();
+    CHECK(*count == 1);
+    CHECK(*shots == 0);
+}
+
+TEST_CASE("Sequence analysis isolates late conflicts and callback exceptions", "[eventengine][sequenceanalysis]")
+{
+    using namespace STI::Engine;
+    using namespace STI::Device;
+    using namespace std::chrono_literals;
+    SequenceModeDevice device("Late", 52, "Normal");
+    auto scheduler = schedulerFor(device);
+    auto source = makeSource();
+    auto plan = makeSequence(source);
+    SequenceAnalysis request{PostProcessTarget("Late", "sum"), {}, "same"};
+    plan->postProcessSequence(request);
+    auto done = std::make_shared<std::promise<void>>();
+    auto ready = done->get_future();
+    device.addPostProcessingSequenceTarget("sum", [done](auto, const auto&) {
+        done->set_value();
+        return STI::Utils::MetaData{};
+    });
+    device.addPostProcessingSequenceTarget("broken", [](auto, const auto&) -> STI::Utils::MetaData {
+        throw std::runtime_error("bad data");
+    });
+    auto id = scheduler->addSequence(plan, source).seqid;
+    auto shot = makeSequenceShot(*scheduler, device.getID(), source);
+    std::shared_ptr<RawEventGroup> group;
+    shot->getRootEventGroup(group);
+    request.options["x"] = {true};
+    group->postProcessSequence(request);
+    group->postProcessSequence({PostProcessTarget("Late", "broken")});
+    group->postProcessSequence({PostProcessTarget("Late", "sum")});
+    auto parse = scheduler->parse(shot, firstEntry(id));
+    REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Completed);
+    REQUIRE(scheduler->play(parse.pid, source).status == EngineJobStatus::New);
+    REQUIRE(ready.wait_for(3s) == std::future_status::ready);
+    REQUIRE(scheduler->getStatus(id) == EngineJobStatus::Completed);
+    std::shared_ptr<PostProcessingManager> base;
+    REQUIRE(device.getPostProcessingManager(base));
+    auto manager = std::dynamic_pointer_cast<LocalPostProcessingManager>(base);
+    REQUIRE(manager);
+    manager->stop();
+    auto conflict = manager->sequenceOutcome(id, "sequence-1");
+    auto exception = manager->sequenceOutcome(id, "sequence-2");
+    REQUIRE(conflict);
+    CHECK(conflict->key == "same");
+    CHECK(conflict->status == PostProcessingStatus::Failed);
+    CHECK(conflict->errorMessage.find("index=0") != std::string::npos);
+    REQUIRE(exception);
+    CHECK(exception->errorMessage == "bad data");
+    CHECK(exception->status == PostProcessingStatus::Failed);
+}
+
+TEST_CASE("Submitted sequence analysis survives failed parses and cancellation", "[eventengine][sequenceanalysis]")
+{
+    using namespace STI::Engine;
+    using namespace std::chrono_literals;
+    SequenceModeDevice device("Failures", 53, "Normal");
+    auto scheduler = schedulerFor(device);
+    auto source = makeSource();
+    auto plan = makeSequence(source);
+    auto result = std::make_shared<std::promise<std::shared_ptr<SequenceResult>>>();
+    auto ready = result->get_future();
+    device.addPostProcessingSequenceTarget("sum", [result](auto snapshot, const auto&) {
+        result->set_value(snapshot);
+        return STI::Utils::MetaData{};
+    });
+    SequenceAnalysis request{PostProcessTarget("Failures", "sum"), {}, "one"};
+    plan->postProcessSequence(request);
+    const bool partial = GENERATE(false, true);
+    if (partial) plan->addEntry(SequenceIndex(1, 0), {});
+    auto id = scheduler->addSequence(plan, source).seqid;
+    auto group = std::make_shared<RawEventGroup>("root", "");
+    group->addEvent(RawEventTarget(device.getID(), 99), 1'000'000.0, MixedValue(1.0), RawEventType::Play);
+    request.options["ignored"] = {true};
+    group->postProcessSequence(request);
+    auto parse = scheduler->parse(scheduler->createShot(plan->shotConfig, group), firstEntry(id));
+    REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Canceled);
+    if (partial) scheduler->cancelSequence(id);
+    REQUIRE(ready.wait_for(3s) == std::future_status::ready);
+    auto snapshot = ready.get();
+    CHECK(snapshot->canceled == partial);
+    CHECK(snapshot->outcomes.at(SequenceIndex(0, 0)).execution == SequenceExecution::ParseFailed);
+    if (partial) CHECK(snapshot->outcomes.size() == 2);
 }

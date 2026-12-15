@@ -1,3 +1,5 @@
+#include "SequenceAnalysisPy.h"
+#include <sti/engine/SequenceResult.h>
 #include <sti/LocalDevice.h>
 #include <sti/device/PostProcessingControl.h>
 
@@ -13,7 +15,7 @@
 #include "ChannelManagerPy.h"
 #include "DevicePy.h"
 #include "LocalDevicePy.h"
-#include "MixedValuePy.h"
+#include <sti/utils/MixedValue.h>
 #include "PersistenceManagerPy.h"
 #include "SynchronousEventPy.h"
 #include "TaskPy.h"
@@ -38,6 +40,34 @@ using STI::Utils::Task;
 
 namespace
 {
+// A successful final result must preserve every element, including empty lists.
+STI::Utils::MixedValue sequenceResultValue(py::handle item, const std::string& path, unsigned depth = 0)
+{
+    if (item.is_none()) return {};
+    if (py::isinstance<py::bool_>(item)) return item.cast<bool>();
+    if (py::isinstance<py::int_>(item)) {
+        try {
+            return item.cast<int>();
+        }
+        catch (const py::cast_error&) {
+            throw std::invalid_argument("Sequence result " + path + " exceeds the signed 32-bit integer range");
+        }
+    }
+    if (py::isinstance<py::float_>(item)) return item.cast<double>();
+    if (py::isinstance<py::str>(item)) return item.cast<std::string>();
+    if (py::isinstance<py::list>(item) || py::isinstance<py::tuple>(item)) {
+        if (depth >= 64) throw std::invalid_argument("Sequence result " + path + " nested too deeply");
+        STI::Utils::MixedValue result;
+        result.setValue(STI::Utils::MixedValueVector{});
+        std::size_t index = 0;
+        for (auto element : item) {
+            result.addValue(sequenceResultValue(element, path + "[" + std::to_string(index++) + "]", depth + 1));
+        }
+        return result;
+    }
+    throw std::invalid_argument("Unsupported sequence result value at " + path);
+}
+
 std::shared_ptr<STI::Device::PostProcessingControl> processing(LocalDevicePy& local)
 {
     std::shared_ptr<STI::Device::PostProcessingManager> manager;
@@ -145,6 +175,31 @@ void init_LocalDevice(py::module& m)
         .def("cancelPostProcessing", [](LocalDevicePy& self, std::uint64_t run) {
             return processing(self)->cancel(run);
         }, py::arg("run"))
+        .def("addPostProcessingSequenceTarget", [](LocalDevicePy& self, const std::string& name,
+                std::function<py::object(std::shared_ptr<STI::Engine::SequenceResult>, py::object, py::object)> callback,
+                const std::string& description) {
+            auto device = std::dynamic_pointer_cast<STI::Device::LocalDevice>(self.getDevice());
+            if (!device || !callback) throw std::invalid_argument("Expected a local device and callable");
+            return device->addPostProcessingSequenceTarget(name, [callback = std::move(callback)](
+                    const std::shared_ptr<STI::Engine::SequenceResult>& snapshot,
+                    const STI::Engine::AnalysisValue::Map& options) {
+                py::gil_scoped_acquire gil;
+                try {
+                    auto result = callback(snapshot, STI::Python::pythonValue({options}), py::none());
+                    if (!py::isinstance<py::dict>(result))
+                        throw std::invalid_argument("Sequence callback must return a dictionary");
+                    STI::Utils::MetaData data;
+                    for (auto [key, item] : result.cast<py::dict>()) {
+                        if (!py::isinstance<py::str>(key))
+                            throw std::invalid_argument("Sequence result keys must be strings");
+                        auto name = key.cast<std::string>();
+                        data.addMetaData(name, sequenceResultValue(item, name));
+                    }
+                    return data;
+                }
+                catch (py::error_already_set& error) { throw std::runtime_error(error.what()); }
+            }, description);
+        }, py::arg("name"), py::arg("function"), py::arg("description") = "")
         .def("addPostProcessingTarget", &LocalDevicePy::addPostProcessingTarget,
                 py::arg("name"), py::arg("function"), py::arg("description") = "")
         .def("addMetadata",

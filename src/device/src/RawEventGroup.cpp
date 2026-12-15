@@ -784,6 +784,7 @@ void RawEventGroup::clear()
     parsedVars.clear();
     parsedTags.clear();
     postProcessReqs.clear();
+    sequenceAnalysis.clear();
 
     for (auto& g : subgroups) {
         if (g != 0) {

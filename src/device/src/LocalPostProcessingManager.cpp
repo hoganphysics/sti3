@@ -6,6 +6,7 @@
 #include <sti/device/DeviceTrace.h>
 #include <sti/device/PersistenceManager.h>
 #include <sti/device/Logger.h>
+#include <sti/engine/SequenceResult.h>
 #include <sti/engine/ShotResult.h>
 
 #include <boost/uuid/random_generator.hpp>
@@ -249,10 +250,101 @@ std::shared_ptr<const PostProcessingCompleteMessage> LocalPostProcessingManager:
     return it == records.end() ? nullptr : it->second.outcome;
 }
 
+PostProcessingTargetBuilder LocalPostProcessingManager::addPostProcessingSequenceTarget(
+    const std::string& name, SequenceProcessingFunction function, const std::string& description)
+{
+    auto callback = std::make_shared<const SequenceProcessingFunction>(std::move(function));
+    std::lock_guard lock(registryMutex);
+    auto& entry = sequenceTargets[name];
+    entry.function.swap(callback);
+    entry.info = {name, description, {}};
+    return PostProcessingTargetBuilder(entry.info);
+}
+
+std::vector<PostProcessingTargetInfo> LocalPostProcessingManager::getPostProcessingSequenceTargets() const
+{
+    std::lock_guard lock(registryMutex);
+    std::vector<PostProcessingTargetInfo> result;
+    for (const auto& [name, entry] : sequenceTargets) result.push_back(entry.info);
+    return result;
+}
+
+void LocalPostProcessingManager::enqueueSequence(
+    const std::shared_ptr<const STI::Engine::SequenceResult>& snapshot,
+    const DeviceID& owner, const STI::Engine::SequenceInvocation& invocation)
+{
+    auto message = std::make_shared<SequencePostProcessingCompleteMessage>(DeviceTrace(deviceID));
+    message->seqid = snapshot->seqid;
+    message->owner = owner;
+    message->targetDevice = invocation.request.target.device().deviceID();
+    message->targetName = invocation.request.target.name();
+    message->requestId = invocation.requestId;
+    message->key = invocation.request.key;
+    message->errorMessage = invocation.error;
+
+    std::unique_lock lock(registryMutex);
+    if (!finalRecords.try_emplace({snapshot->seqid, invocation.requestId}).second) return;
+    if (message->errorMessage.empty()) {
+        auto target = sequenceTargets.find(message->targetName);
+        if (stopped) message->errorMessage = "Sequence processing stopped";
+        else if (target == sequenceTargets.end()) message->errorMessage = "Unknown sequence target";
+        else if (invocation.request.collect || invocation.request.wait)
+            message->errorMessage = "Collection is unavailable in end-only analysis";
+        else try {
+            finals.startWith([this](auto run) { return std::thread(managerWorker(this, std::move(run))); });
+            // Copy only the handle under the registry lock. Each consumer gets
+            // its own detached plan, copied on the final worker.
+            if (finals.addEvent([this, snapshot, message, callback = target->second.function,
+                                 options = invocation.request.options](bool execute) {
+                if (!execute) message->errorMessage = "Sequence processing stopped before execution";
+                else try {
+                    message->results = (*callback)(snapshot->copy(), options);
+                    message->status = PostProcessingStatus::Success;
+                }
+                catch (const std::exception& e) { message->errorMessage = e.what(); }
+                catch (...) { message->errorMessage = "Sequence callback failed"; }
+                publishSequence(message);
+            })) return;
+            message->errorMessage = "Sequence queue closed";
+        }
+        catch (const std::exception& e) { message->errorMessage = e.what(); }
+    }
+    lock.unlock();
+    publishSequence(message);
+}
+
+void LocalPostProcessingManager::publishSequence(
+    const std::shared_ptr<SequencePostProcessingCompleteMessage>& message)
+{
+    {
+        std::lock_guard lock(registryMutex);
+        FinalKey key{message->seqid, message->requestId};
+        finalRecords.at(key) = message;
+        finalHistory.push_back(key);
+        if (finalHistory.size() > 4096) {
+            finalRecords.erase(finalHistory.front());
+            finalHistory.pop_front();
+        }
+    }
+    if (dispatcher) {
+        try { dispatcher->addMessage(std::make_shared<SequencePostProcessingCompleteMessage>(*message)); }
+        catch (...) { /* The recorded outcome remains available. */ }
+    }
+}
+
+std::shared_ptr<const STI::Device::SequencePostProcessingCompleteMessage>
+LocalPostProcessingManager::sequenceOutcome(const STI::Engine::SequenceID& id, const std::string& requestId) const
+{
+    std::lock_guard lock(registryMutex);
+    auto it = finalRecords.find({id, requestId});
+    return it == finalRecords.end() ? nullptr : it->second;
+}
+
 void LocalPostProcessingManager::stop()
 {
     std::call_once(closeOnce, [this] {
         std::deque<Route> forwarding;
+        std::deque<Route> finalWork;
         std::deque<PostProcessWorkItem> abandoned;
         {
             std::lock_guard lock(registryMutex);
@@ -260,7 +352,9 @@ void LocalPostProcessingManager::stop()
             abandoned.swap(pending);
             changed.notify_all();
             forwarding = routes.closeAndTakePending();
+            finalWork = finals.closeAndTakePending();
         }
+        for (auto& finish : finalWork) finish(false);
         for (auto& route : forwarding) route(false);
         for (const auto& item : abandoned) {
             dispatchComplete(item, PostProcessingStatus::Failed, {}, "post-processing stopped before execution");
@@ -271,6 +365,7 @@ void LocalPostProcessingManager::stop()
     if (workerManager == this) return;
     std::call_once(joinOnce, [this] {
         routes.stop();
+        finals.stop();
         if (worker.joinable()) worker.join();
         if (watchdog.joinable()) watchdog.join();
     });

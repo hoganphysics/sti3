@@ -70,7 +70,7 @@ using STI::Engine::EngineID;
 void init_EventEngineScheduler(py::module& m)
 {
 
-    py::class_<LocalShot, std::shared_ptr<LocalShot>>(m, "LocalShot")
+    py::class_<LocalShot, Shot, std::shared_ptr<LocalShot>>(m, "LocalShot")
         .def(py::init<const ShotConfig&, const std::shared_ptr<STI::Engine::RawEventGroup>&>(), py::arg("shotConfig"), py::arg("baseGroup"))
         .def("getShotConfig", &LocalShot::getShotConfig)
         .def("addEvent",

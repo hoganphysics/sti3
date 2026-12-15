@@ -241,6 +241,16 @@ std::shared_ptr<STI::Device::VersionManager> DevicePy::getVersionManager()
     return manager;
 }
 
+std::vector<STI::Device::PostProcessingTargetInfo> DevicePy::getPostProcessingSequenceTargets()
+{
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    if (device_ != 0 && device_->getPostProcessingManager(manager) && manager != 0) {
+        return manager->getPostProcessingSequenceTargets();
+    }
+
+    return {};
+}
+
 std::vector<STI::Device::PostProcessingTargetInfo> DevicePy::getPostProcessingTargets()
 {
     std::shared_ptr<STI::Device::PostProcessingManager> manager;

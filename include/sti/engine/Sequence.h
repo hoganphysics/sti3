@@ -1,6 +1,7 @@
 #ifndef STI_ENGINE_SEQUENCE_H
 #define STI_ENGINE_SEQUENCE_H
 
+#include <sti/engine/SequenceAnalysis.h>
 #include <sti/engine/SequenceID.h>
 #include <sti/engine/ShotConfig.h>
 
@@ -52,6 +53,10 @@ public:
 
     void append(const std::set<ParsedVar>& overwritten);
     
+    // Local declarations, independent of the hard-timed event table.
+    std::vector<SequenceAnalysis> sequenceAnalysis;
+    void postProcessSequence(const SequenceAnalysis& request) { sequenceAnalysis.push_back(request); }
+
     ShotConfig shotConfig;  //shot config for this sequence
 
     std::map<SequenceIndex, SequenceEntry> sequenceTable;

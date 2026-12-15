@@ -28,6 +28,16 @@ void init_DeviceMessageReceiver(py::module& m)
 	// Unknown 
 
     py::class_<DeviceMessageReceiverPy, std::shared_ptr<DeviceMessageReceiverPy>>(m, "DeviceMessageReceiver")
+        .def("__addSequenceCompleteListener", [](DeviceMessageReceiverPy& self,
+                const STI::Device::DeviceID& source, const std::string& name,
+                std::function<void(const std::shared_ptr<STI::Device::SequencePostProcessingCompleteMessage>&)> handler) {
+            self.addSequenceCompleteListener(source, name, [handler = std::move(handler)](const auto& message) {
+                py::gil_scoped_acquire gil;
+                try { handler(message); }
+                catch (py::error_already_set& e) { e.discard_as_unraisable("Sequence completion listener"); }
+            });
+        },
+             py::arg("sourceDeviceID"), py::arg("listenerName"), py::arg("handler"))
         .def("__addRefreshListener", &DeviceMessageReceiverPy::addRefreshListener, 
                                             py::arg("sourceDeviceID"), py::arg("listenerName"), py::arg("handler") )
         .def("__addCollectionUpdateListener", &DeviceMessageReceiverPy::addCollectionUpdateListener, 

@@ -27,6 +27,7 @@ namespace Device
 {
 
 class PostProcessingCompleteMessage;
+class SequencePostProcessingCompleteMessage;
 class DeviceMessageDispatcher;
 class PersistenceManager;
 class Logger;
@@ -66,6 +67,14 @@ public:
                                                         const std::string& description = "");
 
     std::vector<PostProcessingTargetInfo> getPostProcessingTargets() const override;
+
+    PostProcessingTargetBuilder addPostProcessingSequenceTarget(const std::string& name,
+        SequenceProcessingFunction function, const std::string& description = "");
+    std::vector<PostProcessingTargetInfo> getPostProcessingSequenceTargets() const override;
+    void enqueueSequence(const std::shared_ptr<const STI::Engine::SequenceResult>& snapshot,
+                         const DeviceID& owner, const STI::Engine::SequenceInvocation& invocation);
+    std::shared_ptr<const SequencePostProcessingCompleteMessage> sequenceOutcome(
+        const STI::Engine::SequenceID& id, const std::string& requestId) const;
 
     bool requestPostProcessing(const std::string& name,
                                const STI::Engine::ShotID& shotID,
@@ -171,6 +180,18 @@ private:
         using EventQueue::startWith;
         void handleEvent(const Route& route) override { route(true); }
     } routes;
+
+    RoutingQueue finals;
+    struct SequenceTarget {
+        std::shared_ptr<const SequenceProcessingFunction> function;
+        PostProcessingTargetInfo info;
+    };
+    std::map<std::string, SequenceTarget> sequenceTargets;
+    using FinalKey = std::pair<STI::Engine::SequenceID, std::string>;
+    std::map<FinalKey, std::shared_ptr<const SequencePostProcessingCompleteMessage>> finalRecords;
+    std::deque<FinalKey> finalHistory;
+    void publishSequence(const std::shared_ptr<SequencePostProcessingCompleteMessage>& message);
+
 };
 
 

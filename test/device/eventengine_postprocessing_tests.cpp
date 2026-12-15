@@ -4,6 +4,8 @@
 #include <sti/device/DeviceCollection.h>
 #include <sti/device/DeviceID.h>
 #include <sti/engine/EngineID.h>
+#include <sti/engine/AddSequenceStatus.h>
+#include <sti/engine/SequenceResult.h>
 #include <sti/engine/EngineJobID.h>
 #include <sti/engine/EngineJobStatus.h>
 #include <sti/engine/EventEngineScheduler.h>
@@ -790,4 +792,52 @@ TEST_CASE("Forwarding assigns separate IDs before routing identical unnumbered r
     }
     REQUIRE(destination->outcome(played.sid, "route/0"));
     CHECK(*calls == 4);
+}
+
+TEST_CASE("Standalone playback ignores sequence declarations and final analysis bypasses a busy shot worker",
+          "[eventengine][sequenceanalysis]")
+{
+    using namespace std::chrono_literals;
+    using namespace STI::Engine;
+    auto owner = std::make_shared<PlayingDevice>("Owner", 54, "root");
+    auto device = std::make_shared<PlayingDevice>("Analysis", 55, owner->getID().getID());
+    device->addPartner(owner->getID());
+    auto distribution = distributeDevices({owner, device});
+    auto scheduler = schedulerFor(*owner);
+    auto started = std::make_shared<std::promise<void>>();
+    auto busy = started->get_future();
+    auto release = std::make_shared<std::promise<void>>();
+    device->addPostProcessingTarget("mean", [started, gate = release->get_future().share()](auto, const auto&) {
+        started->set_value();
+        gate.wait_for(6s);
+        return MetaData{};
+    });
+    auto finished = std::make_shared<std::promise<SequenceID>>();
+    auto ready = finished->get_future();
+    device->addPostProcessingSequenceTarget("mean", [finished](auto result, const auto&) {
+        finished->set_value(result->seqid);
+        return MetaData{};
+    });
+    PostProcessTarget target(RawEventTargetDevice(device->getID()), "mean");
+    auto shot = makeShot(*scheduler, owner->getID(), &target);
+    std::shared_ptr<RawEventGroup> group;
+    shot->getRootEventGroup(group);
+    group->postProcessSequence({target});
+    group->postProcessSequence({PostProcessTarget("Unreachable", "missing")});
+    auto parse = scheduler->parse(shot);
+    REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Completed);
+    CHECK(countParsingMessages(parseMessagesFor(*scheduler, parse.pid), "Missing post-processing target") == 0);
+    auto source = shot->getShotConfig().jobSourceID;
+    auto play = scheduler->play(parse.pid, source);
+    REQUIRE(waitForShotTerminal(*scheduler, play.sid) == EngineJobStatus::Completed);
+    REQUIRE(busy.wait_for(2s) == std::future_status::ready);
+    CHECK(ready.wait_for(0s) == std::future_status::timeout);
+
+    auto plan = std::make_shared<Sequence>(SequenceType::Closed);
+    plan->postProcessSequence({PostProcessTarget("Analysis", "mean")});
+    auto id = scheduler->addSequence(plan, source).seqid;
+    auto status = ready.wait_for(2s);
+    release->set_value();
+    REQUIRE(status == std::future_status::ready);
+    CHECK(ready.get() == id);
 }

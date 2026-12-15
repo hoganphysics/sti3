@@ -112,6 +112,11 @@ def meas(channel, time, value=None, group="") :
 #def meas(channel, time, group="") :
 #    return _meas(channel, time, _makeStackTrace(), group)
 
+def postProcessSequence(target, options=None, *, key=None):
+    """Request one end-only callback for the enclosing sequence."""
+    return _group("").postProcessSequence(target, options, key=key)
+
+
 def postProcess(target, options=None, *, key=None) :
     return _postProcess(target, options or {}, _makeStackTrace(), "" if key is None else key)
 
