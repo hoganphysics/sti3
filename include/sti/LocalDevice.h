@@ -174,7 +174,8 @@ public:
 
 	void addTask(const std::shared_ptr<STI::Utils::Task>& task);
     STI::Device::PostProcessingTargetBuilder addPostProcessingSequenceTarget(const std::string& name,
-        STI::Device::SequenceProcessingFunction function, const std::string& description = "");
+        STI::Device::SequenceProcessingFunction function, const std::string& description = "",
+        STI::Device::SequenceProgressFunction onEntry = {});
 	STI::Device::PostProcessingTargetBuilder addPostProcessingTarget(const std::string& name,
 		STI::Device::PostProcessingFunction function, const std::string& description = "");
 	bool addVersionInfo(const VersionInfo& version);

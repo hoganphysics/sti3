@@ -52,6 +52,56 @@ TEST_CASE("SequenceJob joins out-of-order plays and saves by repeat and freezes 
     CHECK(result->shots.at(second) == b);
 }
 
+TEST_CASE("SequenceJob counts terminal rows once in completion order", "[sequencejob][progress]")
+{
+    const EngineJobSourceID source;
+    const auto id = SequenceID::generateUniqueID(source);
+    auto plan = std::make_shared<Sequence>(SequenceType::Open);
+    const SequenceIndex first(0, 0), second(0, 1), third(1, 1);
+    for (auto index : {first, second, third}) plan->addEntry(index, {});
+    auto result = std::make_shared<SequenceResult>(id, plan);
+    SequenceJob job(EngineJobID(id), {}, plan, result);
+    const auto parse = ParseID::generateUniqueID(source, SequenceEntryID(id, first));
+    const auto repeat = ParseID::generateUniqueID(source, SequenceEntryID(id, second));
+    const auto play = ShotID::generateUniqueID(parse, source);
+    const auto queued = ShotID::generateUniqueID(repeat, source);
+    REQUIRE(job.accept(parse));
+    REQUIRE(job.accept(play));
+    REQUIRE(job.accept(repeat));
+    REQUIRE(job.accept(queued));
+    job.settle(parse, EngineJobStatus::Completed);
+    job.analysis.push_back({{}, "sequence-1", "timing", {}});
+    CHECK(job.takeProgress().empty());
+    job.settle(repeat, EngineJobStatus::Canceled);
+    job.settle(queued, EngineJobStatus::Canceled, true);
+    job.recordSave(play, {SequenceExecution::Completed, SequenceSave::Partial});
+    auto events = job.takeProgress();
+    REQUIRE(events.size() == 1);
+    CHECK(events.front().index == second);
+    CHECK(events.front().finished == 1);
+    CHECK_FALSE(events.front().total);
+    CHECK(events.front().entryStatus == SequenceExecution::ParseFailed);
+    CHECK(events.front().saveStatus == SequenceSave::NotAttempted);
+
+    job.settle(play, EngineJobStatus::Completed);
+    job.settle(play, EngineJobStatus::Canceled);
+    job.cancel();
+    job.cancel();
+    events = job.takeProgress();
+    REQUIRE(events.size() == 2);
+    CHECK(events[0].index == first);
+    CHECK(events[0].shotID == play);
+    CHECK(events[0].finished == 2);
+    CHECK_FALSE(events[0].total);
+    CHECK(events[0].saveStatus == SequenceSave::Partial);
+    CHECK(events[1].index == third);
+    CHECK_FALSE(events[1].shotID);
+    CHECK(events[1].finished == 3);
+    CHECK(events[1].total == 3);
+    CHECK(events[1].entryStatus == SequenceExecution::Canceled);
+    CHECK(job.takeProgress().empty());
+}
+
 TEST_CASE("SequenceJob retains failed parses even when a play was queued", "[sequencejob][sequence]")
 {
     const EngineJobSourceID source;

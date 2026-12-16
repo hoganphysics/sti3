@@ -19,6 +19,7 @@ namespace Engine
 {
 class ShotResult;
 class SequenceResult;
+struct SequenceProgress;
 }
 
 namespace Device
@@ -32,6 +33,9 @@ namespace Device
 using PostProcessingFunction =
     std::function<STI::Utils::MetaData(const std::shared_ptr<STI::Engine::ShotResult>&, const STI::Utils::MetaData&)>;
 
+
+using SequenceProgressFunction = std::function<void(
+    const STI::Engine::SequenceProgress&, const STI::Engine::AnalysisValue::Map&)>;
 
 using SequenceProcessingFunction = std::function<STI::Utils::MetaData(
     const std::shared_ptr<STI::Engine::SequenceResult>&, const STI::Engine::AnalysisValue::Map&)>;

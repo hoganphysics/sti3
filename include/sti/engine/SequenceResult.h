@@ -32,6 +32,18 @@ struct SequenceOutcome
 };
 
 
+struct SequenceProgress
+{
+    SequenceID seqid;
+    std::string requestId;
+    SequenceIndex index;
+    std::optional<ShotID> shotID;
+    SequenceExecution entryStatus;
+    SequenceSave saveStatus;
+    std::size_t finished;
+    std::optional<std::size_t> total;
+};
+
 struct SequenceMatch
 {
     std::string requestId;

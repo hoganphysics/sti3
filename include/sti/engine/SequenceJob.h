@@ -1,7 +1,7 @@
 #ifndef STI_ENGINE_SEQUENCEJOB_H
 #define STI_ENGINE_SEQUENCEJOB_H
 
-#include <sti/engine/SequenceAnalysis.h>
+#include <sti/engine/SequenceResult.h>
 #include <sti/device/DeviceID.h>
 #include <sti/engine/SequenceID.h>
 #include <sti/engine/EngineID.h>
@@ -20,7 +20,6 @@ namespace Engine
 {
 
 class Sequence;
-class SequenceResult;
 class SequenceInputs;
 struct SequenceOutcome;
 
@@ -55,6 +54,7 @@ public:
     std::shared_ptr<SequenceResult> sequenceResult;
 
     std::vector<SequenceInvocation> analysis;
+    std::vector<SequenceProgress> takeProgress();
 
     std::shared_ptr<SequenceInputs> inputs;
     STI::Utils::TimeStamp lastJobTimestamp;
@@ -73,6 +73,9 @@ private:
     bool submissionsClosed = false;
     std::set<EngineJobID> pending;
     std::map<SequenceIndex, ParseID> parses;
+    std::size_t finished = 0;
+    std::vector<SequenceProgress> progress;
+    void markTerminal(const SequenceIndex& index);
     void finishUnplayed();
 };
 

@@ -14,6 +14,7 @@
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <cmath>
+#include <iostream>
 #include <exception>
 #include <stdexcept>
 
@@ -520,11 +521,14 @@ std::shared_ptr<const PostProcessingCompleteMessage> LocalPostProcessingManager:
 }
 
 PostProcessingTargetBuilder LocalPostProcessingManager::addPostProcessingSequenceTarget(
-    const std::string& name, SequenceProcessingFunction function, const std::string& description)
+    const std::string& name, SequenceProcessingFunction function, const std::string& description,
+    SequenceProgressFunction onEntry)
 {
+    auto hook = onEntry ? std::make_shared<const SequenceProgressFunction>(std::move(onEntry)) : nullptr;
     auto callback = std::make_shared<const SequenceProcessingFunction>(std::move(function));
     std::lock_guard lock(registryMutex);
     auto& entry = sequenceTargets[name];
+    entry.onEntry.swap(hook);
     entry.function.swap(callback);
     entry.info = {name, description, {}};
     return PostProcessingTargetBuilder(entry.info);
@@ -536,6 +540,31 @@ std::vector<PostProcessingTargetInfo> LocalPostProcessingManager::getPostProcess
     std::vector<PostProcessingTargetInfo> result;
     for (const auto& [name, entry] : sequenceTargets) result.push_back(entry.info);
     return result;
+}
+
+void LocalPostProcessingManager::enqueueProgress(
+    const STI::Engine::SequenceProgress& event, const STI::Engine::SequenceInvocation& invocation)
+{
+    auto report = [id = event.seqid, index = event.index, request = invocation.requestId](const char* error) {
+        std::cerr << "Sequence onEntry " << id.print() << " " << request << " "
+                  << index.print() << " failed " << error << std::endl;
+    };
+    try {
+        std::lock_guard lock(registryMutex);
+        auto target = sequenceTargets.find(invocation.request.target.name());
+        if (stopped || target == sequenceTargets.end() || !target->second.onEntry) return;
+        progress.startWith([this](auto run) { return std::thread(managerWorker(this, std::move(run))); });
+        auto update = event;
+        update.requestId = invocation.requestId;
+        progress.addEvent([hook = target->second.onEntry, update = std::move(update),
+                           options = invocation.request.options, report](bool run) {
+            if (!run) return;
+            try { (*hook)(update, options); }
+            catch (const std::exception& error) { report(error.what()); }
+            catch (...) { report("Unknown exception"); }
+        });
+    }
+    catch (const std::exception& error) { report(error.what()); }
 }
 
 void LocalPostProcessingManager::enqueueSequence(
@@ -707,6 +736,7 @@ void LocalPostProcessingManager::stop()
     std::call_once(closeOnce, [this] {
         std::deque<Route> forwarding;
         std::deque<Route> finalWork;
+        std::deque<Route> progressWork;
         std::deque<PostProcessWorkItem> abandoned;
         {
             std::lock_guard lock(registryMutex);
@@ -715,6 +745,7 @@ void LocalPostProcessingManager::stop()
             changed.notify_all();
             forwarding = routes.closeAndTakePending();
             finalWork = finals.closeAndTakePending();
+            progressWork = progress.closeAndTakePending();
             for (auto& [key, wait] : waiting) finalWork.push_back(std::move(wait.finish));
             waiting.clear();
             signal->notify();
@@ -732,6 +763,7 @@ void LocalPostProcessingManager::stop()
         routes.stop();
         if (coordinator.joinable()) coordinator.join();
         finals.stop();
+        progress.stop();
         if (worker.joinable()) worker.join();
         if (watchdog.joinable()) watchdog.join();
     });

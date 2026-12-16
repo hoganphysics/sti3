@@ -136,7 +136,7 @@ def test_standalone_shot_uses_same_typed_options(stipy_modules, tmp_path, monkey
     received = Queue()
 
     def analyze(shot, options):
-        received.put(options)
+        received.put((shot.sequenceEntry, options))
         return {}
 
     def timing():
@@ -149,7 +149,7 @@ def test_standalone_shot_uses_same_typed_options(stipy_modules, tmp_path, monkey
     parsed = scheduler.parse(sti.LocalShot(shot.shotconfig(), shot.rootgroup()))
     wait_for(scheduler, parsed.pid)
     wait_for(scheduler, scheduler.play(parsed.pid, shot.shotconfig().jobSourceID).sid)
-    assert received.get(timeout=5) == {"config": {"scale": 3}, "empty": []}
+    assert received.get(timeout=5) == (None, {"config": {"scale": 3}, "empty": []})
 
 
 def test_collection_independent_waits_and_late_declarations(stipy_modules, tmp_path, monkeypatch):
@@ -306,3 +306,186 @@ def test_collection_invalid_wait(stipy_modules, wait):
     with pytest.raises(ValueError, match="wait"):
         plan.postProcessSequence(sti.postTarget("Analysis", "summary"),
                                  collect=sti.postTarget("Analysis", "mean"), wait=wait)
+
+
+def test_progress_while_shot_analysis_is_blocked(stipy_modules, tmp_path, monkeypatch, capfd):
+    from threading import Event
+
+    monkeypatch.chdir(tmp_path)
+    sti, _ = stipy_modules
+    example = Path(__file__).resolve().parents[3] / "examples/python/postProcess/sequence.py"
+    simulation = runpy.run_path(str(example))
+    device = simulation["Simulation"]("Analysis", "localhost", 0, "root")
+    device.addOutputChannel(0, sti.MixedValueType.Double, "simulated")
+    scheduler = device.getEngineScheduler()
+    channel = sti.RawEventTarget(device.getID(), 0)
+    source = sti.postTarget(sti.RawEventTargetDevice(device.getID()), "mean")
+    target = sti.postTarget("Analysis", "summary")
+    release = Event()
+    membership = Queue()
+    progress = Queue()
+    completed = Queue()
+    device.getMessageReceiver().addListener(
+        sti.DeviceMessageType.SequencePostProcessingComplete, device.getID(), "results", completed.put
+    )
+
+    def analyze(shot, options):
+        membership.put(shot.sequenceEntry)
+        assert release.wait(15)
+        return {"mean": 2.5}
+
+    def update(event, options):
+        progress.put((event, options["label"]))
+        if event.finished == 1 and options["label"] == "live":
+            raise ValueError("simulated progress failure")
+
+    def summarize(sequence, options, rows):
+        assert sequence.finalized and len(sequence.outcomes) == 3
+        if options["label"] == "collect":
+            assert [row.matches[0].result["mean"] for row in rows] == [2.5] * 3
+        return {"label": options["label"]}
+
+    device.addPostProcessingTarget("mean", analyze)
+    device.addPostProcessingSequenceTarget("summary", summarize, onEntry=update)
+    device.addPostProcessingSequenceTarget("quiet", summarize)
+
+    def timing():
+        sti.event(channel, 10_000_000, 1.0)
+        sti.postProcess(source)
+        sti.postProcessSequence(target, {"label": "live"})
+
+    plan = sti.makesequence(timing, [{}, {}, {}])
+    plan.postProcessSequence(target, {"label": "live"})
+    plan.postProcessSequence(target, {"label": "collect"}, collect=source)
+    plan.postProcessSequence(sti.postTarget("Analysis", "quiet"), {"label": "quiet"})
+    owner = plan.shotConfig.jobSourceID
+    run = scheduler.addSequence(plan, owner)
+    shots = {}
+    try:
+        for index, entry in plan.sequenceTable.items():
+            shot = sti.makeshot(timing, entry.overwritten, sti.ShotType.SequenceEntry)
+            local = sti.LocalShot(shot.shotconfig(), shot.rootgroup())
+            parsed = scheduler.parse(local, sti.SequenceEntryID(run.seqid, index))
+            simulation["wait_for"](scheduler, parsed.pid)
+            shots[index] = scheduler.play(parsed.pid, owner).sid
+            simulation["wait_for"](scheduler, shots[index])
+            if len(shots) == 1:
+                assert membership.get(timeout=5) == sti.SequenceEntryID(run.seqid, index)
+
+        events = [progress.get(timeout=5) for _ in range(6)]
+        assert "simulated progress failure" in capfd.readouterr().err
+        assert membership.empty()
+        messages = [completed.get(timeout=5) for _ in range(2)]
+        assert {m.results["label"] for m in messages} == {"live", "quiet"}
+    finally:
+        release.set()
+    messages.append(completed.get(timeout=5))
+    assert messages[-1].results == {"label": "collect"}
+    assert progress.empty() and completed.empty()
+    for message in messages:
+        label = message.results["label"]
+        updates = [event for event, name in events if name == label]
+        if label == "quiet":
+            assert not updates
+            continue
+        assert [e.finished for e in updates] == [1, 2, 3]
+        assert [e.index for e in updates] == list(shots)
+        for event in updates:
+            assert event.seqid == run.seqid and event.requestId == message.requestId
+            assert event.shotID == shots[event.index] and event.total == 3
+            assert event.entryStatus == sti.SequenceExecution.Completed
+            assert event.saveStatus == sti.SequenceSave.Saved
+
+
+@pytest.mark.parametrize("attached", [False, True])
+def test_progress_late_registration_open_and_cancel(stipy_modules, tmp_path, monkeypatch, attached):
+    from threading import Event
+    from time import monotonic, sleep
+
+    monkeypatch.chdir(tmp_path)
+    sti, _ = stipy_modules
+    example = Path(__file__).resolve().parents[3] / "examples/python/postProcess/sequence.py"
+    simulation = runpy.run_path(str(example))
+    device = simulation["Simulation"]("Analysis", "localhost", 0, "root")
+    device.addOutputChannel(0, sti.MixedValueType.Double, "simulated")
+    scheduler = device.getEngineScheduler()
+    target = sti.postTarget("Analysis", "summary")
+    progress = Queue()
+    finals = Queue()
+    release = Event()
+
+    def update(event, options):
+        progress.put((options["label"], event))
+        if event.finished == 3:
+            release.wait(15)
+
+    def summarize(sequence, options, rows):
+        finals.put((options["label"], sequence))
+        return {}
+
+    device.addPostProcessingSequenceTarget("summary", summarize, onEntry=update)
+
+    def timing():
+        sti.event(sti.RawEventTarget(device.getID(), 0), 10_000_000, 1.0)
+        sti.postProcessSequence(target, {"label": "late"})
+
+    def invalid():
+        sti.event(sti.RawEventTarget(device.getID(), 99), 10_000_000, 1.0)
+        sti.postProcessSequence(target, {"label": "ignored"})
+
+    plan = sti.makesequence(timing, [{}, {}, {}])
+    plan.type = sti.SequenceType.Open
+    expected = {"late"}
+    if attached:
+        plan.postProcessSequence(target, {"label": "attached"})
+        expected.add("attached")
+    owner = plan.shotConfig.jobSourceID
+    run = scheduler.addSequence(plan, owner)
+    first, second, third = plan.sequenceTable
+
+    def parse(fn, index):
+        shot = sti.makeshot(fn, plan.sequenceTable[index].overwritten, sti.ShotType.SequenceEntry)
+        local = sti.LocalShot(shot.shotconfig(), shot.rootgroup())
+        return scheduler.parse(local, sti.SequenceEntryID(run.seqid, index)).pid
+
+    rejected = parse(invalid, first)
+    deadline = monotonic() + 5
+    while scheduler.getStatus(rejected) != sti.EngineJobStatus.Canceled:
+        assert monotonic() < deadline
+        sleep(0.01)
+    if attached:
+        label, failed = progress.get(timeout=5)
+        assert label == "attached" and failed.index == first and failed.finished == 1
+        assert failed.entryStatus == sti.SequenceExecution.ParseFailed
+        assert failed.saveStatus == sti.SequenceSave.NotAttempted and failed.shotID is None
+        assert failed.total is None
+    pid = parse(timing, second)
+    simulation["wait_for"](scheduler, pid)
+    simulation["wait_for"](scheduler, scheduler.play(pid, owner).sid)
+    updates = dict(progress.get(timeout=5) for _ in expected)
+    assert set(updates) == expected
+    for event in updates.values():
+        assert event.finished == 2 and event.total is None and event.index == second
+
+    try:
+        scheduler.cancelSequence(run.seqid)
+        scheduler.cancelSequence(run.seqid)
+        first_cancel = progress.get(timeout=5)
+        # Final callbacks can finish while the progress worker is still occupied.
+        snapshots = dict(finals.get(timeout=5) for _ in expected)
+        assert set(snapshots) == expected
+        for snapshot in snapshots.values():
+            assert snapshot.canceled and len(snapshot.outcomes) == 3
+            assert snapshot.outcomes[first].execution == sti.SequenceExecution.ParseFailed
+    finally:
+        release.set()
+    canceled = dict([first_cancel])
+    if attached:
+        canceled.update([progress.get(timeout=5)])
+    assert canceled.keys() == updates.keys()
+    for label, event in canceled.items():
+        assert event.requestId == updates[label].requestId
+        assert event.index == third and event.finished == event.total == 3
+        assert event.entryStatus == sti.SequenceExecution.Canceled
+        assert event.saveStatus == sti.SequenceSave.NotAttempted and event.shotID is None
+    assert progress.empty()

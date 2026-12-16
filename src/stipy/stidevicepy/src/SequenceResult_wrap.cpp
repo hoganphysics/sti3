@@ -45,6 +45,16 @@ void init_SequenceResult(py::module& m)
         .def_readonly("reason", &SequenceOutcome::reason)
         .def_readonly("saveReason", &SequenceOutcome::saveReason);
 
+    py::class_<SequenceProgress>(m, "SequenceProgress")
+        .def_readonly("seqid", &SequenceProgress::seqid)
+        .def_readonly("requestId", &SequenceProgress::requestId)
+        .def_readonly("index", &SequenceProgress::index)
+        .def_readonly("shotID", &SequenceProgress::shotID)
+        .def_readonly("entryStatus", &SequenceProgress::entryStatus)
+        .def_readonly("saveStatus", &SequenceProgress::saveStatus)
+        .def_readonly("finished", &SequenceProgress::finished)
+        .def_readonly("total", &SequenceProgress::total);
+
     py::class_<SequenceMatch>(m, "SequenceMatch")
         .def_readonly("requestId", &SequenceMatch::requestId)
         .def_readonly("key", &SequenceMatch::key)

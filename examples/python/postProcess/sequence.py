@@ -1,4 +1,4 @@
-"""Three simulated shots, no shot analysis, one final summary. Run with STIPy installed."""
+"""Three simulated shots, live progress and one final summary. Run with STIPy installed."""
 
 from queue import Queue
 from time import monotonic, sleep
@@ -33,7 +33,13 @@ def wait_for(scheduler, job_id):
 def main():
     device = Simulation("Analysis", "localhost", 0, "root")
     device.addOutputChannel(0, sti.MixedValueType.Double, "simulated")
-    device.addPostProcessingSequenceTarget("summary", summarize).addOption("label")
+    progress = Queue()
+
+    def on_entry(event, options):
+        # Hand off to the display thread. No shot data needs to be loaded here.
+        progress.put((options["label"], event))
+
+    device.addPostProcessingSequenceTarget("summary", summarize, onEntry=on_entry).addOption("label")
     target = sti.postTarget("Analysis", "summary")
     options = {"label": "points"}
     completed = Queue()
@@ -59,6 +65,10 @@ def main():
         wait_for(scheduler, parsed.pid)
         played = scheduler.play(parsed.pid, source)
         wait_for(scheduler, played.sid)
+
+        label, event = progress.get(timeout=5)
+        assert event.seqid == run.seqid and event.index == index
+        print(label, event.finished, "/", event.total, event.saveStatus)
 
     message = completed.get(timeout=5)
     assert message.seqid == run.seqid

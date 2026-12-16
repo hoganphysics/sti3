@@ -14,6 +14,7 @@
 #include <sti/engine/EventEngineScheduler.h>
 #include <sti/engine/ParseID.h>
 #include <sti/engine/ShotID.h>
+#include <sti/engine/SequenceResult.h>
 
 #include <sti/utils/SynchronizedMap.h>
 
@@ -227,6 +228,8 @@ private:
         std::shared_ptr<SequenceResult> retiredLiveResult;
         std::shared_ptr<SequenceJob> finalized;
         std::shared_ptr<SequenceInputs> inputs;
+        std::vector<SequenceProgress> progress;
+        std::vector<SequenceInvocation> recipients;
     };
     std::list<PendingUpdate> pendingUpdates;
     bool getSequenceIDForJob(const EngineJobID& jobID, SequenceID& seqid) const;
@@ -240,7 +243,7 @@ private:
     std::weak_ptr<STI::Device::PostProcessingManager> analysisOrigin;
     std::weak_ptr<STI::Device::DeviceCollection> analysisDevices;
     void resolveAnalysis(std::vector<SequenceAnalysis>& requests) const;
-    void dispatchAnalysis(const SequenceJob& job) const;
+    void dispatchAnalysis(const PendingUpdate& update) const;
     void completeSequenceJob(const std::shared_ptr<SequenceJob>& job);
     void updateSequenceJobStatus(const EngineJobID& jobID, EngineJobStatus status, bool skipped = false);
 

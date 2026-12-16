@@ -63,6 +63,11 @@ void init_ShotResult(py::module& m)
 
     py::class_<ShotResult, std::shared_ptr<ShotResult>>(m, "ShotResult")
         .def_readonly("sid", &ShotResult::sid)
+        .def_property_readonly("sequenceEntry", [](const ShotResult& shot) -> py::object {
+            const auto& parse = shot.sid.parseID;
+            if (parse.shotType != STI::Engine::ShotType::SequenceEntry) return py::none();
+            return py::cast(parse.sequenceEntryID, py::return_value_policy::copy);
+        })
         .def_readonly("playTime", &ShotResult::playTime)
         .def_readonly("jobOwner", &ShotResult::jobOwner)
         .def_readonly("attributes", &ShotResult::attributes)

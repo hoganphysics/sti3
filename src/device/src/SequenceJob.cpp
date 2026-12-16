@@ -6,6 +6,7 @@
 #include <sti/engine/EventEngineJob.h>
 
 using STI::Engine::SequenceJob;
+using STI::Engine::SequenceProgress;
 using STI::Engine::Sequence;
 using STI::Engine::SequenceResult;
 using STI::Engine::EngineJobStatus;
@@ -87,13 +88,36 @@ void SequenceJob::settle(const EngineJobID& id, EngineJobStatus status, bool ski
         }
     }
     if (row.execution != SequenceExecution::Pending) {
-        sequenceResult->status[index] = row.execution == SequenceExecution::Completed
-            ? EngineJobStatus::Completed : EngineJobStatus::Canceled;
+        markTerminal(index);
         if (row.save == SequenceSave::NotAttempted && row.saveReason.empty()) {
             row.saveReason = "No shot save attempted";
         }
     }
     if (submissionsClosed && pending.empty()) finishUnplayed();
+}
+
+void SequenceJob::markTerminal(const SequenceIndex& index)
+{
+    // A failed parse and its queued play may both settle the same row.
+    auto& status = sequenceResult->status[index];
+    if (status == EngineJobStatus::Completed || status == EngineJobStatus::Canceled) return;
+    const auto& row = sequenceResult->outcomes.at(index);
+    status = row.execution == SequenceExecution::Completed
+        ? EngineJobStatus::Completed : EngineJobStatus::Canceled;
+    ++finished;
+    if (analysis.empty()) return; // Future declarations get the count without replay.
+    SequenceProgress event{jobID.seqid, {}, index, {}, row.execution, row.save, finished, {}};
+    if (auto shot = sequenceResult->shots.find(index); shot != sequenceResult->shots.end())
+        event.shotID = shot->second;
+    if (sequence->type == SequenceType::Closed) event.total = sequence->sequenceTable.size();
+    progress.push_back(std::move(event));
+}
+
+std::vector<SequenceProgress> SequenceJob::takeProgress()
+{
+    std::vector<SequenceProgress> events;
+    events.swap(progress);
+    return events;
 }
 
 void SequenceJob::finishUnplayed()
@@ -103,7 +127,7 @@ void SequenceJob::finishUnplayed()
         row.execution = sequenceResult->canceled ? SequenceExecution::Canceled : SequenceExecution::Skipped;
         row.reason = sequenceResult->canceled ? "Sequence canceled" : "Closed without playback";
         row.saveReason = "No shot save attempted";
-        sequenceResult->status[index] = EngineJobStatus::Canceled;
+        markTerminal(index);
     }
 }
 

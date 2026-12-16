@@ -966,6 +966,49 @@ the submitted plan raises ``ValueError``. If a later parse reveals a conflict,
 that key receives one failed completion with the entry index. Playback and
 other requests continue.
 
+To show progress, supply the optional keyword-only hook at registration.
+
+.. code-block:: py
+
+    from queue import Queue
+
+    updates = Queue()
+
+    def on_entry(event, options):
+        updates.put((event.seqid, event.requestId, event.finished, event.total))
+
+    device.addPostProcessingSequenceTarget("summary", summary, onEntry=on_entry)
+
+Each active request receives one ``onEntry(event, options)`` call per newly
+terminal entry in completion order, after the save attempt or a decision to
+skip saving. The return value is ignored. A ``SequenceProgress`` event carries
+``seqid``, ``requestId``, the full ``index`` (including repeat), ``shotID``
+or ``None``, ``entryStatus`` (``SequenceExecution``), and ``saveStatus``
+(``SequenceSave``). ``finished`` counts all terminal entries including failures,
+skips and cancellations. ``total`` is ``None`` while open and becomes the
+plan size after close. Closing alone does not replay events.
+
+Attached requests start at submission. Timing requests start on the first
+successful parse that declares them. If entry one fails to parse and entry
+two introduces the request, its first update can be 2/3. The final snapshot
+still includes all three entries. A conflicting key stops future updates for
+that request.
+
+The local device serializes progress on a separate worker. With the first
+image mean calculation blocked, progress can reach 3/3 while a collecting
+callback still waits. The final callback can also run before the last hook
+returns. Synchronize shared data and keep hooks short. A hook exception is
+reported to standard error with the sequence, request and index. Later hooks
+and final analysis continue. Python callbacks still share the interpreter
+lock. Device shutdown discards queued progress and waits for a running hook.
+
+Inside an ordinary shot callback, ``shot.sequenceEntry`` is a
+``SequenceEntryID`` with ``seqID`` and ``seqIndex``, or ``None`` for a
+standalone shot. Membership remains available after the sequence ends and
+does not indicate how many entries have finished. Run
+``examples/python/postProcess/sequence.py`` to see three simulated updates
+and one final summary.
+
 After a closed sequence settles, including save attempts, each callback gets
 its own snapshot of the finalized ``SequenceResult``. Use ``seqid``, ``canceled``,
 ``sequence.sequenceTable``, ``outcomes`` and ``shots``. Join by ``SequenceIndex``

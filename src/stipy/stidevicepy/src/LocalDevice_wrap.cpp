@@ -189,9 +189,21 @@ void init_LocalDevice(py::module& m)
         }, py::arg("run"))
         .def("addPostProcessingSequenceTarget", [](LocalDevicePy& self, const std::string& name,
                 std::function<py::object(std::shared_ptr<STI::Engine::SequenceResult>, py::object, py::object)> callback,
-                const std::string& description) {
+                const std::string& description,
+                std::function<void(py::object, py::object)> onEntry) {
             auto device = std::dynamic_pointer_cast<STI::Device::LocalDevice>(self.getDevice());
             if (!device || !callback) throw std::invalid_argument("Expected a local device and callable");
+            STI::Device::SequenceProgressFunction progress;
+            if (onEntry) {
+                progress = [hook = std::move(onEntry)](const STI::Engine::SequenceProgress& event,
+                                                       const STI::Engine::AnalysisValue::Map& options) {
+                    py::gil_scoped_acquire gil;
+                    try {
+                        hook(py::cast(event, py::return_value_policy::copy), STI::Python::pythonValue({options}));
+                    }
+                    catch (py::error_already_set& error) { throw std::runtime_error(error.what()); }
+                };
+            }
             return device->addPostProcessingSequenceTarget(name, [callback = std::move(callback)](
                     const std::shared_ptr<STI::Engine::SequenceResult>& snapshot,
                     const STI::Engine::AnalysisValue::Map& options) {
@@ -210,8 +222,9 @@ void init_LocalDevice(py::module& m)
                     return data;
                 }
                 catch (py::error_already_set& error) { throw std::runtime_error(error.what()); }
-            }, description);
-        }, py::arg("name"), py::arg("function"), py::arg("description") = "")
+            }, description, std::move(progress));
+        }, py::arg("name"), py::arg("function"), py::arg("description") = "",
+           py::kw_only(), py::arg("onEntry") = py::none())
         .def("addPostProcessingTarget", &LocalDevicePy::addPostProcessingTarget,
                 py::arg("name"), py::arg("function"), py::arg("description") = "")
         .def("addMetadata",

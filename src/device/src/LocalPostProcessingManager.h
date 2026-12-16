@@ -79,8 +79,11 @@ public:
     std::vector<PostProcessingTargetInfo> getPostProcessingTargets() const override;
 
     PostProcessingTargetBuilder addPostProcessingSequenceTarget(const std::string& name,
-        SequenceProcessingFunction function, const std::string& description = "");
+        SequenceProcessingFunction function, const std::string& description = "",
+        SequenceProgressFunction onEntry = {});
     std::vector<PostProcessingTargetInfo> getPostProcessingSequenceTargets() const override;
+    void enqueueProgress(const STI::Engine::SequenceProgress& event,
+                         const STI::Engine::SequenceInvocation& invocation);
     void enqueueSequence(const std::shared_ptr<const STI::Engine::SequenceResult>& snapshot,
                          const DeviceID& owner, const STI::Engine::SequenceInvocation& invocation);
     std::shared_ptr<const SequencePostProcessingCompleteMessage> sequenceOutcome(
@@ -210,8 +213,10 @@ private:
     } routes;
 
     RoutingQueue finals;
+    RoutingQueue progress;
     struct SequenceTarget {
         std::shared_ptr<const SequenceProcessingFunction> function;
+        std::shared_ptr<const SequenceProgressFunction> onEntry;
         PostProcessingTargetInfo info;
     };
     std::map<std::string, SequenceTarget> sequenceTargets;

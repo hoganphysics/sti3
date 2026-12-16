@@ -802,11 +802,12 @@ void LocalEventEngineScheduler::resolveAnalysis(std::vector<SequenceAnalysis>& r
     }
 }
 
-void LocalEventEngineScheduler::dispatchAnalysis(const SequenceJob& job) const
+void LocalEventEngineScheduler::dispatchAnalysis(const PendingUpdate& update) const
 {
     using namespace STI::Device;
     auto origin = std::dynamic_pointer_cast<LocalPostProcessingManager>(analysisOrigin.lock());
-    for (auto invocation : job.analysis) {
+    const auto& requests = update.finalized ? update.finalized->analysis : update.recipients;
+    for (auto invocation : requests) {
         auto destination = origin;
         const auto& target = invocation.request.target.device();
         if (target.isAbstract()) {
@@ -825,7 +826,11 @@ void LocalEventEngineScheduler::dispatchAnalysis(const SequenceJob& job) const
                 if (invocation.error.empty()) invocation.error = "Sequence target device unavailable locally";
             }
         }
-        if (destination) destination->enqueueSequence(job.sequenceResult, localDeviceID, invocation);
+        if (!destination) continue;
+        if (update.finalized)
+            destination->enqueueSequence(update.finalized->sequenceResult, localDeviceID, invocation);
+        else if (invocation.error.empty())
+            for (const auto& event : update.progress) destination->enqueueProgress(event, invocation);
     }
 }
 
@@ -1468,6 +1473,14 @@ void LocalEventEngineScheduler::promoteSequenceJob(const std::shared_ptr<Sequenc
 // A completed run must not depend on another job arriving or a free engine.
 void LocalEventEngineScheduler::completeSequenceJob(const std::shared_ptr<SequenceJob>& job)
 {
+    // Freeze recipients at settlement. Later parses can add requests or invalidate a key
+    // before the scheduler drains the FIFO outside jobMutex.
+    if (auto events = job->takeProgress(); !events.empty()) {
+        auto& update = pendingUpdates.emplace_back();
+        update.progress = std::move(events);
+        update.recipients = job->analysis;
+        jobCondition.notify_all();
+    }
     if (!job->finalize()) return;
     ++schedulingRevision;
     if (currentSequenceJob == job) currentSequenceJob.reset();
@@ -1609,9 +1622,9 @@ void LocalEventEngineScheduler::assignJobs()
                 pendingUpdates.pop_front();
                 jobLock.unlock();
                 if (update.terminalJob) markTerminal(*update.terminalJob, update.message->jobStatus);
-                if (update.finalized) dispatchAnalysis(*update.finalized);
+                if (update.finalized || !update.progress.empty()) dispatchAnalysis(update);
                 if (update.inputs) update.inputs->sealCollections();
-                sendMessage(update.message);
+                if (update.message) sendMessage(update.message);
             } // release the message and any evicted jobs before relocking
             jobLock.lock();
             continue;
