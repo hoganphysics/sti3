@@ -50,6 +50,10 @@ public:
 
     ShotResultStatus status;
 
+    // Runtime only. XML alone cannot prove the original measurement context.
+    bool loadedFromXml = false;
+    bool verifiedXmlContext = false;
+
     //The result is stored by the device in a repository. Initially, only the local device data is available.
     //Data from other (owned) devices must be collected. If it isn't all collected, the result is a partial record.
     //This is the list of devices (owned by the local device) that have not been collected yet.

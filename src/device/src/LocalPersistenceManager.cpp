@@ -1056,6 +1056,8 @@ bool LocalPersistenceManager::saveShotLocal(const STI::Engine::ShotID& sid,
         collector->getResults()->status = shotStatus;
         if (fullShotResult->shotResult != 0) {
             collector->getResults()->jobOwner = fullShotResult->shotResult->jobOwner;
+            // Recollecting an XML reload cannot recover omitted V3 context.
+            collector->getResults()->loadedFromXml = fullShotResult->shotResult->loadedFromXml;
         }
     }
 

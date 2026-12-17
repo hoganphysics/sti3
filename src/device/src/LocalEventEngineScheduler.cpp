@@ -730,8 +730,14 @@ std::vector<STI::Engine::PostProcessAdmission> LocalEventEngineScheduler::distri
         // pointer may escape into the owner's asynchronous handoff.
         DeviceID branch;
         STI::Device::LocalPostProcessingManager::Delivery deliver;
-        if (tree && tree->getBranchToTarget(localDeviceID, target, branch)) {
-            deliver = [collection, branch, target, source = request, tree, shotID, jobOwnerID]
+        std::shared_ptr<STI::Device::Device> direct;
+        // V3 receipts need a direct owner-to-analysis route. A tree hop
+        // through an older scheduler would silently drop the collection.
+        const bool partner = inputs && collection && collection->get(target, direct) && direct &&
+            !std::dynamic_pointer_cast<STI::Device::LocalDevice>(direct);
+        if (partner || (tree && tree->getBranchToTarget(localDeviceID, target, branch))) {
+            if (partner) branch = target;
+            deliver = [collection, branch, target, source = request, tree, shotID, jobOwnerID, router = origin.get()]
                       (const PostProcessIdentity& identity) {
                 auto request = STI::Device::LocalPostProcessingManager::routedRequest(source, identity);
                 std::shared_ptr<STI::Device::Device> device;
@@ -739,8 +745,20 @@ std::vector<STI::Engine::PostProcessAdmission> LocalEventEngineScheduler::distri
                 if (branch == target) {
                     std::shared_ptr<STI::Device::PostProcessingManager> destination;
                     if (!device->getPostProcessingManager(destination) || !destination) return Admission::Unreachable;
+                    if (router && !identity.collection.expired() &&
+                        !std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(destination)) {
+                        auto peer = std::dynamic_pointer_cast<STI::Device::SequencePeer>(destination);
+                        if (peer && peer->supportsSequences())
+                            return router->forwardCollected(peer, shotID, jobOwnerID, request);
+                        if (auto ledger = identity.collection.lock())
+                            ledger->settle(shotID, identity.requestId, nullptr, "Peer lacks sequence support");
+                    }
                     return destination->admit(request.target().name(), shotID, jobOwnerID,
                                               request.options(), request.identity);
+                }
+                if (!std::dynamic_pointer_cast<STI::Device::LocalDevice>(device)) {
+                    if (auto ledger = identity.collection.lock())
+                        ledger->settle(shotID, identity.requestId, nullptr, "Collection needs a direct partner");
                 }
                 std::shared_ptr<EventEngineScheduler> scheduler;
                 if (!device->getEngineScheduler(scheduler) || !scheduler) return Admission::Unreachable;
@@ -809,6 +827,7 @@ void LocalEventEngineScheduler::dispatchAnalysis(const PendingUpdate& update) co
     const auto& requests = update.finalized ? update.finalized->analysis : update.recipients;
     for (auto invocation : requests) {
         auto destination = origin;
+        std::shared_ptr<STI::Device::Device> partner;
         const auto& target = invocation.request.target.device();
         if (target.isAbstract()) {
             if (invocation.error.empty()) invocation.error = "Missing or ambiguous device " + target.name();
@@ -817,20 +836,22 @@ void LocalEventEngineScheduler::dispatchAnalysis(const PendingUpdate& update) co
             auto collection = analysisDevices.lock();
             std::shared_ptr<STI::Device::Device> device;
             std::shared_ptr<PostProcessingManager> manager;
-            if (collection && collection->get(target.deviceID(), device) &&
-                std::dynamic_pointer_cast<LocalDevice>(device) && device->getPostProcessingManager(manager))
-                destination = std::dynamic_pointer_cast<LocalPostProcessingManager>(manager);
-            else destination.reset();
+            if (collection && collection->get(target.deviceID(), device) && device) {
+                if (!std::dynamic_pointer_cast<LocalDevice>(device)) partner = device;
+                else if (device->getPostProcessingManager(manager))
+                    destination = std::dynamic_pointer_cast<LocalPostProcessingManager>(manager);
+                else destination.reset();
+            } else destination.reset();
             if (!destination) {
                 destination = origin;
-                if (invocation.error.empty()) invocation.error = "Sequence target device unavailable locally";
+                if (invocation.error.empty()) invocation.error = "Sequence target device unavailable locally or through partners";
             }
         }
         if (!destination) continue;
         if (update.finalized)
-            destination->enqueueSequence(update.finalized->sequenceResult, localDeviceID, invocation);
+            destination->enqueueSequence(update.finalized->sequenceResult, localDeviceID, invocation, partner);
         else if (invocation.error.empty())
-            for (const auto& event : update.progress) destination->enqueueProgress(event, invocation);
+            for (const auto& event : update.progress) destination->enqueueProgress(event, invocation, partner);
     }
 }
 

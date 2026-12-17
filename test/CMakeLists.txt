@@ -86,6 +86,7 @@ add_executable(sti3_test_device
   device/logid_tests.cpp
   device/logrecordfile_tests.cpp
   device/legacyshotrepository_tests.cpp
+  device/serializedrepository_tests.cpp
   device/versionmanager_tests.cpp
   device/postprocesstarget_tests.cpp
   device/postprocessingmanager_tests.cpp
@@ -160,6 +161,7 @@ catch_discover_tests(sti3_test_device
 add_executable(sti3_test_network
   network/exportedfileserver_tests.cpp
   network/networkdevicehub_tests.cpp
+  network/sequencepeer_tests.cpp
   network/convert/basic_convert_tests.cpp
   network/convert/enum_convert_tests.cpp
   network/convert/record_convert_tests.cpp

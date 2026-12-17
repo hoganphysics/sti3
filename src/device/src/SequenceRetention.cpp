@@ -276,6 +276,12 @@ void SequenceInputs::releaseCollection(uint64_t bytes)
     registry->retained -= bytes;
 }
 
+std::shared_ptr<SequenceCollection> SequenceCollection::forTarget(const PostProcessTarget& target) const
+{
+    auto guard = inputs.lock();
+    return guard ? guard->collection(target) : nullptr;
+}
+
 SequenceCollection::~SequenceCollection()
 {
     if (auto guard = inputs.lock()) guard->releaseCollection(bytes);
@@ -387,6 +393,30 @@ void SequenceCollection::settle(const ShotID& shot, const std::string& id,
     if (signal) signal->notify();
 }
 
+bool SequenceCollection::hasCapacity() const
+{
+    std::lock_guard lock(mutex);
+    return !exceeded;
+}
+
+std::optional<SequenceMatch> SequenceCollection::receipt(const ShotID& shot, const std::string& id,
+                                                         bool copyResult) const
+{
+    std::lock_guard lock(mutex);
+    if (exceeded) throw std::runtime_error("Collection options resource limit");
+    auto row = entries.find(shot);
+    if (row == entries.end() || !row->second.contains(id))
+        throw std::runtime_error("Remote collection ID unavailable");
+    auto& match = row->second.at(id).match;
+    if (match.status.empty()) return {};
+    SequenceMatch result;
+    if (copyResult) {
+        result = match;
+        if (match.result) result.result = copySequenceMetadata(*match.result);
+    }
+    return result;
+}
+
 size_t SequenceCollection::pending(const std::shared_ptr<CollectionSignal>& signal)
 {
     std::lock_guard lock(mutex);
@@ -481,6 +511,16 @@ std::shared_ptr<SequenceInputs> SequenceResult::retainInputs() const
     return access && inputError().empty() ? access->inputs.lock() : nullptr;
 }
 
+std::shared_ptr<SequenceInputs> SequenceRetention::bindPartner(SequenceResult& view,
+    std::function<std::shared_ptr<ShotResult>(const ShotID&)> read)
+{
+    // Each callback owns one view. The owner keeps the actual reservation
+    // until completion, and performs the normal file integrity checks there.
+    auto inputs = std::make_shared<SequenceRetention>(1, 0)->begin(view, {});
+    view.access->partnerRead = std::move(read);
+    return inputs;
+}
+
 std::shared_ptr<ShotResult> SequenceResult::loadShot(const SequenceIndex& index) const
 {
     auto reader = retainInputs();
@@ -500,11 +540,22 @@ std::shared_ptr<ShotResult> SequenceResult::loadShot(const SequenceIndex& index)
     auto shot = shots.find(index);
     if (shot == shots.end()) throw ShotUnavailableError(index, "Missing ShotID");
     if (auto error = inputError(); !error.empty()) throw ShotUnavailableError(index, error);
+    if (access->partnerRead) {
+        if (!reader) throw ShotUnavailableError(index, "Partner reader expired");
+        if (!detail::belongsTo(shot->second, seqid, index))
+            throw ShotUnavailableError(index, "Partner shot identity mismatch");
+        try {
+            auto result = access->partnerRead(shot->second);
+            if (!result || detail::partnerIdentity(result->sid) != detail::partnerIdentity(shot->second)) throw std::runtime_error("Partner shot unavailable");
+            return result;
+        } catch (const std::exception& e) { throw ShotUnavailableError(index, e.what()); }
+        catch (...) { throw ShotUnavailableError(index, "Shot owner unreachable"); }
+    }
     auto owner = access->owner.lock();
     if (!owner) throw ShotUnavailableError(index, "Shot owner unreachable");
     try {
         std::shared_ptr<ShotResult> result;
-        if (!owner->getShotResult(shot->second, result) || !result || result->sid != shot->second)
+        if (!owner->getShotResult(shot->second, result) || !result || detail::partnerIdentity(result->sid) != detail::partnerIdentity(shot->second))
             throw std::runtime_error("Shot missing or expired");
         if (result->shotResultRecord.isPartialRecord()) throw std::runtime_error("Partial save");
         Payload check(*result);

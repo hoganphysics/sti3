@@ -1,7 +1,7 @@
 #ifndef STI_ENGINE_SEQUENCECOLLECTION_H
 #define STI_ENGINE_SEQUENCECOLLECTION_H
 
-#include <sti/engine/SequenceResult.h>
+#include <sti/device/SequencePeer.h>
 #include <sti/engine/PostProcessRequest.h>
 #include <condition_variable>
 #include <mutex>
@@ -34,6 +34,9 @@ public:
     void reconcile(const ShotID& shot, const std::string& id, const PostProcessRequest* replacement);
     void settle(const ShotID& shot, const std::string& id, const Utils::MetaData* result,
                 const std::string& error);
+    std::shared_ptr<SequenceCollection> forTarget(const PostProcessTarget& target) const;
+    bool hasCapacity() const;
+    std::optional<SequenceMatch> receipt(const ShotID& shot, const std::string& id, bool copyResult) const;
     size_t pending(const std::shared_ptr<CollectionSignal>& signal);
     std::vector<SequenceRow> rows(const SequenceResult& snapshot, Clock::time_point cutoff) const;
 
@@ -50,10 +53,15 @@ private:
     mutable std::mutex mutex;
     std::weak_ptr<SequenceInputs> inputs;
     std::weak_ptr<CollectionSignal> listener;
-    std::map<ShotID, std::map<std::string, Slot>> entries;
+    struct ShotLess {
+        bool operator()(const ShotID& a, const ShotID& b) const {
+            return detail::partnerIdentity(a) < detail::partnerIdentity(b);
+        }
+    };
+    std::map<ShotID, std::map<std::string, Slot>, ShotLess> entries;
     // Only superseded pending routes need history. Their original byte
     // reservations stay with this ledger until its last consumer releases it.
-    std::map<ShotID, std::vector<std::pair<Clock::time_point, Slot>>> retired;
+    std::map<ShotID, std::vector<std::pair<Clock::time_point, Slot>>, ShotLess> retired;
     size_t outstanding = 0;
     size_t nextOrder = 0;
     uint64_t bytes = 0;

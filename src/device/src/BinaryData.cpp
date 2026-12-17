@@ -340,7 +340,8 @@ template void BinaryData::save<cereal::JSONOutputArchive>(cereal::JSONOutputArch
 template<class Archive>
 void BinaryData::load(Archive& archive)
 {
-    char* data;
+    // The archive carries dimensions only. Never take ownership of an indeterminate address.
+    char* data = nullptr;
     auto serialBinData = cereal::binary_data(data, 0);
 
     archive(

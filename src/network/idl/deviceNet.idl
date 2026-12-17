@@ -297,6 +297,17 @@ module TNetwork
 
 	interface TPostProcessingManager
 	{
+		unsigned short sequenceVersion();
+		TAdmissionV3 admitV3(in string name, in TShotID sid, in TDeviceID owner,
+			in TMixedValue options, in TPostProcessIdentity identity, in TAnalysisValue typedOptions, in boolean route, in boolean freshRoute);
+		boolean settledV3(in TShotID sid, in string requestId, in TDeviceID owner, in boolean release);
+		void progressV3(in TProgressV3 update, in TAnalysisRequest request);
+		void finalV3(in TFinalV3 snapshot, in TDeviceID owner, in TAnalysisRequest request);
+		boolean replyV3(in TSequenceID seqid, in string requestId, in TDeviceID owner, out TMixedValue results, out string error);
+		string readEntryV3(in TShotID sid, out TShotResult shot);
+		string fetchCollectedV3(in TShotID sid, out TShotResult shot);
+		void sequenceTargetsV3(out TPostProcessingTargetInfoSeq targets);
+
 		TPostProcessAdmission admitV2(in string name, in TShotID shotID, in TDeviceID shotOwnerID,
 			in TMixedValue options, in TPostProcessIdentity identity);
 		void getTargets(out TPostProcessingTargetInfoSeq targets);

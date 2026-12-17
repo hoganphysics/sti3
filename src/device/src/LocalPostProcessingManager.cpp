@@ -3,6 +3,7 @@
 #include "SequenceRetention.h"
 #include "SequenceOverrides.h"
 #include <sti/device/Device.h>
+#include "PartnerShotContext.h"
 #include <sti/device/DeviceMessage.h>
 #include <sti/device/DeviceMessageDispatcher.h>
 #include <sti/device/DeviceTrace.h>
@@ -63,6 +64,9 @@ LocalPostProcessingManager::LocalPostProcessingManager(const DeviceID& deviceID,
   persistenceManager(persistenceManager), logger(logger),
   issuer(boost::uuids::to_string(boost::uuids::random_generator{}()))
 {
+    const auto limits = persistenceManager ? persistenceManager->sequenceRetentionUsage() : SequenceRetentionUsage{};
+    partnerRetention = std::make_shared<Engine::SequenceRetention>(
+        persistenceManager ? limits.maxRuns : 32, persistenceManager ? limits.maxBytes : 1073741824);
 }
 
 LocalPostProcessingManager::~LocalPostProcessingManager()
@@ -145,6 +149,11 @@ PostProcessAdmission LocalPostProcessingManager::admit(PostProcessWorkItem item,
     STI::Engine::PostProcessRequest* request)
 {
     if (!prepare(item, false, request)) return Admission::Duplicate;
+    return enqueueShot(std::move(item));
+}
+
+PostProcessAdmission LocalPostProcessingManager::enqueueShot(PostProcessWorkItem item)
+{
     std::string error;
     {
         std::lock_guard lock(registryMutex);
@@ -190,6 +199,11 @@ public:
 
     PostProcessRequest original;
 
+    // A retry may precede the partner's admission reply. Only that reply
+    // identifies the original target. Keep weak observers until it arrives.
+    using PendingTargets = std::map<PostProcessTarget, std::weak_ptr<SequenceCollection>>;
+    std::optional<PendingTargets> resolving;
+
     void observe(const ShotID& shot, const std::shared_ptr<SequenceCollection>& ledger,
                  const PostProcessTarget& target, bool reconcile)
     {
@@ -206,7 +220,10 @@ public:
         const bool matches = original.target() == target;
         if (reconcile) ledger->reconcile(shot, original.identity.requestId, matches ? &original : nullptr);
         else if (matches) ledger->expect(shot, original);
-        if (!matches) return;
+        if (!matches) {
+            if (resolving) (*resolving)[target] = ledger;
+            return;
+        }
         auto prior = outcome;
         if (!prior) observers.insert(ledger);
         lock.unlock();
@@ -218,11 +235,18 @@ public:
     void follow(const ShotID& shot, const std::shared_ptr<LocalPostProcessDelivery>& prior)
     {
         Observers waiting;
+        std::shared_ptr<SequenceCollection> retry;
         {
             std::lock_guard lock(mutex);
             destination = prior;
             waiting.swap(observers);
+            if (resolving) {
+                auto found = resolving->find(prior->original.target());
+                if (found != resolving->end()) retry = found->second.lock();
+                resolving.reset();
+            }
         }
+        if (retry) prior->observe(shot, retry, prior->original.target(), true);
         for (const auto& observer : waiting)
             if (auto ledger = observer.lock())
                 prior->observe(shot, ledger, original.target(), true);
@@ -233,6 +257,7 @@ public:
         Observers waiting;
         {
             std::lock_guard lock(mutex);
+            resolving.reset();
             displaced = true;
             waiting.swap(observers);
         }
@@ -272,6 +297,7 @@ public:
     void track(Listener notify)
     {
         std::unique_lock lock(mutex);
+        resolving.reset();
         if (destination) {
             auto prior = destination;
             lock.unlock();
@@ -298,6 +324,7 @@ public:
         {
             std::lock_guard lock(mutex);
             if (outcome) return;
+            resolving.reset();
             outcome = message;
             runningAfterTimeout = running;
             for (auto& notify : listeners)
@@ -340,7 +367,8 @@ STI::Engine::PostProcessRequest LocalPostProcessingManager::routedRequest(
 }
 
 bool LocalPostProcessingManager::prepare(PostProcessWorkItem& item, bool route,
-                                         STI::Engine::PostProcessRequest* request)
+                                         STI::Engine::PostProcessRequest* request,
+                                         std::shared_ptr<STI::Engine::LocalPostProcessDelivery>* resolved)
 {
     using namespace STI::Engine;
     auto incoming = route ? nullptr : item.identity.delivery.lock();
@@ -351,16 +379,19 @@ bool LocalPostProcessingManager::prepare(PostProcessWorkItem& item, bool route,
     {
         std::lock_guard lock(history->mutex);
         fresh = reserve(item, route ? "route/" : "direct/");
-        auto& record = history->records.at({item.shotID, item.identity.requestId});
+        auto& record = history->records.at({item.shotID, item.identity.requestId, item.shotOwnerID});
         if (fresh) {
             if (!incoming) candidate->original.identity.requestId = item.identity.requestId;
             candidate->local = !route;
+            if (route && !item.identity.collection.expired() && !item.identity.requestId.empty())
+                candidate->resolving.emplace();
             record.delivery = candidate;
             record.route = route;
         }
         delivery = record.delivery;
         existingRoute = record.route;
     }
+    if (resolved) *resolved = delivery;
     // Execution gets its own bytes. A callback can mutate binary storage
     // even through const MetaData, so keep replay metadata private.
     if (fresh) {
@@ -388,11 +419,11 @@ bool LocalPostProcessingManager::prepare(PostProcessWorkItem& item, bool route,
 bool LocalPostProcessingManager::reserve(PostProcessWorkItem& item, const char* prefix)
 {
     auto& id = item.identity.requestId;
-    if (!id.empty()) return history->records.try_emplace({item.shotID, id}).second;
+    if (!id.empty()) return history->records.try_emplace({item.shotID, id, item.shotOwnerID}).second;
 
     do {
         id = prefix + issuer + "/" + std::to_string(nextNumber++);
-    } while (!history->records.try_emplace({item.shotID, id}).second);
+    } while (!history->records.try_emplace({item.shotID, id, item.shotOwnerID}).second);
     return true;
 }
 
@@ -415,7 +446,7 @@ void LocalPostProcessingManager::deliverRoute(PostProcessWorkItem& item, const D
         {
             std::unique_lock guard(registryMutex);
             std::unique_lock historyLock(history->mutex);
-            Invocation key{item.shotID, item.identity.requestId};
+            Invocation key{item.shotID, item.identity.requestId, item.shotOwnerID};
             history->records.at(key).forwarded = result;
 
             if (generated && result == Admission::Duplicate) {
@@ -425,7 +456,7 @@ void LocalPostProcessingManager::deliverRoute(PostProcessWorkItem& item, const D
                 auto previous = item.identity.delivery.lock();
                 auto next = std::make_shared<STI::Engine::LocalPostProcessDelivery>(
                     deviceID, item, &previous->original);
-                auto& replacement = history->records.at({item.shotID, item.identity.requestId});
+                auto& replacement = history->records.at({item.shotID, item.identity.requestId, item.shotOwnerID});
                 replacement.route = true;
                 replacement.delivery = next;
                 item.identity.delivery = next;
@@ -476,13 +507,15 @@ PostProcessAdmission LocalPostProcessingManager::forward(PostProcessWorkItem ite
         };
         if (!stopped && !missingRoute && outstandingRoutes >= current.capacity + 1) {
             std::lock_guard historyLock(history->mutex);
-            history->records.at({item.shotID, item.identity.requestId}).forwarded = Admission::Unreachable;
+            history->records.at({item.shotID, item.identity.requestId, item.shotOwnerID}).forwarded = Admission::Unreachable;
             queueError = "post-processing routing queue full";
         }
         else if (!stopped && !missingRoute) {
             try {
-                routes.startWith([this](auto run) { return launchRoutingWorker(managerWorker(this, run)); });
-                if (routes.addEvent([this, route](bool active) {
+                auto& queue = request && !item.identity.collection.expired()
+                    ? partners[request->target().device().deviceID()].shots : routes;
+                queue.startWith([this](auto run) { return launchRoutingWorker(managerWorker(this, run)); });
+                if (queue.addEvent([this, route](bool active) {
                     route(active);
                     std::lock_guard guard(registryMutex);
                     --outstandingRoutes;
@@ -493,7 +526,7 @@ PostProcessAdmission LocalPostProcessingManager::forward(PostProcessWorkItem ite
             }
             catch (const std::exception& e) {
                 std::lock_guard historyLock(history->mutex);
-                history->records.at({item.shotID, item.identity.requestId}).forwarded = Admission::Unreachable;
+                history->records.at({item.shotID, item.identity.requestId, item.shotOwnerID}).forwarded = Admission::Unreachable;
                 queueError = std::string("post-processing routing worker unavailable: ") + e.what();
             }
         }
@@ -508,7 +541,7 @@ std::optional<PostProcessAdmission> LocalPostProcessingManager::forwardedAdmissi
     const ShotID& shotID, const std::string& requestId) const
 {
     std::lock_guard lock(history->mutex);
-    auto it = history->records.find({shotID, requestId});
+    auto it = uniqueRequest(history->records, shotID, requestId);
     return it == history->records.end() ? std::nullopt : it->second.forwarded;
 }
 
@@ -516,7 +549,7 @@ std::shared_ptr<const PostProcessingCompleteMessage> LocalPostProcessingManager:
     const ShotID& shotID, const std::string& requestId) const
 {
     std::lock_guard lock(history->mutex);
-    auto it = history->records.find({shotID, requestId});
+    auto it = uniqueRequest(history->records, shotID, requestId);
     return it == history->records.end() ? nullptr : it->second.outcome;
 }
 
@@ -542,8 +575,19 @@ std::vector<PostProcessingTargetInfo> LocalPostProcessingManager::getPostProcess
     return result;
 }
 
+static std::shared_ptr<STI::Device::SequencePeer> sequencePeer(const std::shared_ptr<Device>& partner)
+{
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    if (!partner || !partner->getPostProcessingManager(manager) || !manager)
+        throw std::runtime_error("Sequence partner unreachable");
+    auto peer = std::dynamic_pointer_cast<STI::Device::SequencePeer>(manager);
+    if (!peer || !peer->supportsSequences()) throw std::runtime_error("Peer lacks sequence support");
+    return peer;
+}
+
 void LocalPostProcessingManager::enqueueProgress(
-    const STI::Engine::SequenceProgress& event, const STI::Engine::SequenceInvocation& invocation)
+    const STI::Engine::SequenceProgress& event, const STI::Engine::SequenceInvocation& invocation,
+    std::shared_ptr<Device> partner)
 {
     auto report = [id = event.seqid, index = event.index, request = invocation.requestId](const char* error) {
         std::cerr << "Sequence onEntry " << id.print() << " " << request << " "
@@ -552,11 +596,21 @@ void LocalPostProcessingManager::enqueueProgress(
     try {
         std::lock_guard lock(registryMutex);
         auto target = sequenceTargets.find(invocation.request.target.name());
-        if (stopped || target == sequenceTargets.end() || !target->second.onEntry) return;
-        progress.startWith([this](auto run) { return std::thread(managerWorker(this, std::move(run))); });
+        if (stopped || (!partner && (target == sequenceTargets.end() || !target->second.onEntry))) return;
+        auto& queue = partner ? partners[invocation.request.target.device().deviceID()].progress : progress;
+        queue.startWith([this](auto run) { return std::thread(managerWorker(this, std::move(run))); });
         auto update = event;
         update.requestId = invocation.requestId;
-        progress.addEvent([hook = target->second.onEntry, update = std::move(update),
+        if (partner) {
+            queue.addEvent([partner, update, invocation, report](bool run) {
+                if (!run) return;
+                try { sequencePeer(partner)->receiveProgress(update, invocation); }
+                catch (const std::exception& e) { report(e.what()); }
+                catch (...) { report("Partner route lost"); }
+            });
+            return;
+        }
+        queue.addEvent([hook = target->second.onEntry, update = std::move(update),
                            options = invocation.request.options, report](bool run) {
             if (!run) return;
             try { (*hook)(update, options); }
@@ -569,7 +623,8 @@ void LocalPostProcessingManager::enqueueProgress(
 
 void LocalPostProcessingManager::enqueueSequence(
     const std::shared_ptr<const STI::Engine::SequenceResult>& snapshot,
-    const DeviceID& owner, const STI::Engine::SequenceInvocation& invocation)
+    const DeviceID& owner, const STI::Engine::SequenceInvocation& invocation,
+    std::shared_ptr<Device> partner)
 {
     auto message = std::make_shared<SequencePostProcessingCompleteMessage>(DeviceTrace(deviceID));
     message->seqid = snapshot->seqid;
@@ -589,23 +644,24 @@ void LocalPostProcessingManager::enqueueSequence(
     }
 
     std::unique_lock lock(registryMutex);
-    if (!finalRecords.try_emplace({snapshot->seqid, invocation.requestId}).second) return;
+    if (!finalRecords.try_emplace({snapshot->seqid, invocation.requestId, owner}).second) return;
     if (message->errorMessage.empty()) {
         auto target = sequenceTargets.find(message->targetName);
         if (stopped) message->errorMessage = "Sequence processing stopped";
-        else if (target == sequenceTargets.end()) message->errorMessage = "Unknown sequence target";
+        else if (!partner && target == sequenceTargets.end()) message->errorMessage = "Unknown sequence target";
         else if (auto& source = invocation.request.collect; source &&
-                 (source->isAbstract() || source->device().deviceID() != deviceID))
+                 (source->isAbstract() || source->device().deviceID() != message->targetDevice))
             message->errorMessage = "Collection requires a shot target on the same local device";
         else if (auto wait = invocation.request.wait; wait && (!std::isfinite(*wait) || *wait < 0))
             message->errorMessage = "Invalid collection wait";
         else try {
-            finals.startWith([this](auto run) { return std::thread(managerWorker(this, std::move(run))); });
+            auto& queue = partner ? partners[message->targetDevice].finals : finals;
+            queue.startWith([this](auto run) { return std::thread(managerWorker(this, std::move(run))); });
             // Copy only the handle under the registry lock. Each consumer gets
             // its own detached plan, copied on the final worker.
             std::shared_ptr<STI::Engine::SequenceCollection> collection;
             auto cutoff = Clock::time_point::max();
-            if (auto& source = invocation.request.collect) {
+            if (auto& source = invocation.request.collect; source && !snapshot->rows) {
                 collection = inputs->collection(*source);
                 if (auto seconds = invocation.request.wait) {
                     auto start = snapshot->finalizedAt;
@@ -615,7 +671,7 @@ void LocalPostProcessingManager::enqueueSequence(
                 }
             }
             Route finish = [this, snapshot, message, collection, cutoff, inputs,
-                                 callback = target->second.function,
+                                 partner, invocation, callback = partner ? nullptr : target->second.function,
                                  options = invocation.request.options](bool execute) mutable {
                 if (!execute) {
                     if (message->errorMessage.empty())
@@ -624,11 +680,28 @@ void LocalPostProcessingManager::enqueueSequence(
                 else try {
                     auto view = snapshot->copy();
                     if (collection) view->rows = collection->rows(*snapshot, cutoff);
+                    if (partner) {
+                        auto peer = sequencePeer(partner);
+                        peer->receiveFinal(view, message->owner, invocation);
+                        monitor(message->targetDevice, [this, peer, message, inputs, collection](bool active) {
+                            try {
+                                if (!active) throw std::runtime_error("Sequence routing stopped");
+                                auto result = peer->reply(message->seqid, message->requestId, message->owner);
+                                if (!result) return false;
+                                message->results = std::move(result->results);
+                                message->errorMessage = result->error;
+                                if (result->error.empty()) message->status = PostProcessingStatus::Success;
+                            } catch (...) { message->errorMessage = "Sequence completion route lost"; }
+                            publishSequence(message);
+                            return true;
+                        });
+                        return;
+                    }
                     message->results = (*callback)(view, options);
                     message->status = PostProcessingStatus::Success;
                 }
                 catch (const std::exception& e) { message->errorMessage = e.what(); }
-                catch (...) { message->errorMessage = "Sequence callback failed"; }
+                catch (...) { message->errorMessage = partner ? "Sequence partner route lost" : "Sequence callback failed"; }
                 collection.reset();
                 inputs.reset();
                 publishSequence(message);
@@ -636,12 +709,12 @@ void LocalPostProcessingManager::enqueueSequence(
             if (collection && cutoff > Clock::now() && collection->pending(signal)) {
                 if (!coordinator.joinable())
                     coordinator = std::thread(managerWorker(this, [this] { coordinate(); }));
-                waiting.emplace(FinalKey{snapshot->seqid, invocation.requestId},
-                                Wait{collection, cutoff, message, std::move(finish)});
+                waiting.emplace(FinalKey{snapshot->seqid, invocation.requestId, owner},
+                                Wait{collection, cutoff, message, queue, std::move(finish)});
                 signal->notify();
                 return;
             }
-            if (finals.addEvent(finish)) return;
+            if (queue.addEvent(finish)) return;
             message->errorMessage = "Sequence queue closed";
         }
         catch (const std::exception& e) { message->errorMessage = e.what(); }
@@ -663,7 +736,7 @@ void LocalPostProcessingManager::coordinate()
         for (auto it = waiting.begin(); it != waiting.end();) {
             auto& wait = it->second;
             if (Clock::now() >= wait.cutoff || !wait.collection->pending(signal)) {
-                finals.addEvent(wait.finish);
+                wait.queue.addEvent(wait.finish);
                 it = waiting.erase(it);
             } else {
                 next = std::min(next, wait.cutoff);
@@ -682,7 +755,7 @@ std::vector<STI::Device::PendingCollection> LocalPostProcessingManager::pendingC
     std::lock_guard lock(registryMutex);
     std::vector<PendingCollection> result;
     for (const auto& [key, wait] : waiting)
-        result.push_back({key.first, key.second, wait.collection->pending(signal)});
+        result.push_back({key.id, key.request, wait.collection->pending(signal)});
     return result;
 }
 
@@ -692,7 +765,7 @@ bool LocalPostProcessingManager::cancelCollection(const STI::Engine::SequenceID&
     Route finish;
     {
         std::lock_guard lock(registryMutex);
-        auto entry = waiting.find({id, requestId});
+        auto entry = uniqueRequest(waiting, id, requestId);
         if (entry == waiting.end() || Clock::now() >= entry->second.cutoff ||
             !entry->second.collection->pending(signal)) return false;
         entry->second.message->errorMessage = "Sequence collection canceled";
@@ -709,7 +782,7 @@ void LocalPostProcessingManager::publishSequence(
 {
     {
         std::lock_guard lock(registryMutex);
-        FinalKey key{message->seqid, message->requestId};
+        FinalKey key{message->seqid, message->requestId, message->owner};
         finalRecords.at(key) = message;
         finalHistory.push_back(key);
         if (finalHistory.size() > 4096) {
@@ -727,7 +800,7 @@ std::shared_ptr<const STI::Device::SequencePostProcessingCompleteMessage>
 LocalPostProcessingManager::sequenceOutcome(const STI::Engine::SequenceID& id, const std::string& requestId) const
 {
     std::lock_guard lock(registryMutex);
-    auto it = finalRecords.find({id, requestId});
+    auto it = uniqueRequest(finalRecords, id, requestId);
     return it == finalRecords.end() ? nullptr : it->second;
 }
 
@@ -741,11 +814,17 @@ void LocalPostProcessingManager::stop()
         {
             std::lock_guard lock(registryMutex);
             stopped = true;
+            pollChanged.notify_all();
             abandoned.swap(pending);
             changed.notify_all();
             forwarding = routes.closeAndTakePending();
             finalWork = finals.closeAndTakePending();
             progressWork = progress.closeAndTakePending();
+            for (auto& [device, queues] : partners) {
+                for (auto& task : queues.shots.closeAndTakePending()) forwarding.push_back(std::move(task));
+                for (auto& task : queues.finals.closeAndTakePending()) finalWork.push_back(std::move(task));
+                for (auto& task : queues.progress.closeAndTakePending()) progressWork.push_back(std::move(task));
+            }
             for (auto& [key, wait] : waiting) finalWork.push_back(std::move(wait.finish));
             waiting.clear();
             signal->notify();
@@ -763,9 +842,19 @@ void LocalPostProcessingManager::stop()
         routes.stop();
         if (coordinator.joinable()) coordinator.join();
         finals.stop();
+        for (auto& [device, queues] : partners) {
+            queues.shots.stop();
+            queues.finals.stop();
+            queues.progress.stop();
+        }
+        for (auto& [device, poller] : pollers)
+            if (poller.worker.joinable()) poller.worker.join();
         progress.stop();
         if (worker.joinable()) worker.join();
         if (watchdog.joinable()) watchdog.join();
+        std::lock_guard lock(partnerMutex);
+        reservations.clear();
+        partnerRuns.clear();
     });
 }
 
@@ -927,7 +1016,7 @@ void LocalPostProcessingManager::work()
             std::shared_ptr<STI::Engine::LocalPostProcessDelivery> delivery;
             {
                 std::lock_guard guard(history->mutex);
-                Invocation key{item->shotID, item->identity.requestId};
+                Invocation key{item->shotID, item->identity.requestId, item->shotOwnerID};
                 delivery = history->records.at(key).delivery;
                 history->retire(key);
             }
@@ -950,7 +1039,12 @@ MetaData LocalPostProcessingManager::execute(const PostProcessWorkItem& item)
     if (!function) throw std::runtime_error("post-processing target removed");
 
     std::shared_ptr<PersistenceManager> ownerPM;
-    if (!resolveOwnerPersistenceManager(item.shotOwnerID, ownerPM))
+    std::shared_ptr<Device> partner;
+    if (item.partnerFetch && ownerKey(item.shotOwnerID) != ownerKey(deviceID)) {
+        if (!deviceCollection || !deviceCollection->get(item.shotOwnerID, partner) || !partner ||
+            ownerKey(partner->getID()) != ownerKey(item.shotOwnerID))
+            throw std::runtime_error("Shot owner unreachable");
+    } else if (!resolveOwnerPersistenceManager(item.shotOwnerID, ownerPM))
         throw std::runtime_error("post-processing owner device '" + item.shotOwnerID.getID() +
             "' is not reachable; declare it as a partner (addPartner) on the post-processing device");
 
@@ -960,7 +1054,12 @@ MetaData LocalPostProcessingManager::execute(const PostProcessWorkItem& item)
         if (stopped) throw std::runtime_error("post-processing stopped before fetch");
     }
     std::shared_ptr<ShotResult> shotResult;
-    if (!ownerPM->getShotResult(item.shotID, shotResult) || !shotResult)
+    if (item.partnerFetch)
+        shotResult = partner ? sequencePeer(partner)->fetchCollected(item.shotID) : fetchCollected(item.shotID);
+    else if (!ownerPM->getShotResult(item.shotID, shotResult)) shotResult.reset();
+    if (!shotResult || (item.partnerFetch &&
+         (Engine::detail::partnerIdentity(shotResult->sid) != Engine::detail::partnerIdentity(item.shotID) ||
+          (!shotResult->jobOwner.empty() && ownerKey(shotResult->jobOwner) != ownerKey(item.shotOwnerID)))))
         throw std::runtime_error("shot result '" + item.shotID.print() + "' not found on owner device '" +
                                  item.shotOwnerID.getID() + "'");
 
@@ -1001,11 +1100,11 @@ void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& ite
         std::lock_guard lock(registryMutex);
         running = active.get() == &item && current.stalled;
         std::lock_guard historyLock(history->mutex);
-        auto& record = history->records.at({item.shotID, item.identity.requestId});
+        auto& record = history->records.at({item.shotID, item.identity.requestId, item.shotOwnerID});
         if (record.outcome) return;
         record.outcome = mess;
         delivery = record.delivery;
-        history->remember({item.shotID, item.identity.requestId}, running);
+        history->remember({item.shotID, item.identity.requestId, item.shotOwnerID}, running);
     }
     delivery->complete(replay, running);
     if (dispatcher) {
@@ -1016,4 +1115,332 @@ void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& ite
             // Broadcast is optional. Keep the recorded terminal outcome.
         }
     }
+}
+
+namespace STI::Device {
+
+void LocalPostProcessingManager::monitor(const DeviceID& device, Check check)
+{
+    std::unique_lock lock(registryMutex);
+    if (!stopped) {
+        auto& poller = pollers[device];
+        try {
+            if (!poller.worker.joinable())
+                poller.worker = std::thread(managerWorker(this, [this, &poller] { pollPartners(poller); }));
+            poller.checks.push_back(std::move(check));
+            pollChanged.notify_all();
+            return;
+        } catch (const std::system_error&) {
+            // Settle and release an admitted request even if thread creation fails.
+        }
+    }
+    lock.unlock();
+    check(false);
+}
+
+void LocalPostProcessingManager::pollPartners(Poller& poller)
+{
+    auto& checks = poller.checks;
+    std::deque<Check> batch;
+    auto delay = std::chrono::milliseconds(1);
+    for (;;) {
+        std::unique_lock lock(registryMutex);
+        if (batch.empty()) pollChanged.wait(lock, [&] { return stopped || !checks.empty(); });
+        else pollChanged.wait_for(lock, delay, [&] { return stopped || !checks.empty(); });
+        // Pick up short callbacks promptly, then back off for longer jobs.
+        delay = checks.empty() ? std::min(delay * 2, std::chrono::milliseconds(10))
+                               : std::chrono::milliseconds(1);
+        while (!checks.empty()) {
+            batch.push_back(std::move(checks.front()));
+            checks.pop_front();
+        }
+        bool active = !stopped;
+        lock.unlock();
+        std::erase_if(batch, [active](auto& check) { return check(active); });
+        if (!active) return;
+    }
+}
+
+bool LocalPostProcessingManager::supportsSequences() const { return true; }
+
+PostProcessAdmission LocalPostProcessingManager::forwardCollected(std::shared_ptr<SequencePeer> peer,
+    const ShotID& shot, const DeviceID& owner, Engine::PostProcessRequest request)
+{
+    auto weak = request.identity.collection;
+    auto id = request.identity.requestId;
+    auto fresh = request.identity.freshRoute;
+    auto delivery = request.identity.delivery.lock();
+    request.identity.collection.reset();
+    request.identity.delivery.reset();
+    const auto target = request.target();
+    CollectionAdmission route;
+    auto admission = peer->admitCollected(shot, owner, std::move(request), &route);
+    if (admission == Admission::Unreachable || (fresh && admission == Admission::Duplicate))
+        return admission;
+
+    if (route.original) {
+        const auto& original = *route.original;
+        bool matches = original.target() == target;
+        if (delivery) {
+            PostProcessWorkItem item{original.target().name(), shot, owner, original.options(), original.identity};
+            auto prior = std::make_shared<Engine::LocalPostProcessDelivery>(
+                target.device().deviceID(), item, &original);
+            // A mismatched attempt withdraws its own match. Track the
+            // original receipt for a later correct retry without replay.
+            prior->local = route.reserved;
+            if (!matches) {
+                if (auto ledger = weak.lock()) weak = ledger->forTarget(original.target());
+            }
+            delivery->follow(shot, prior);
+            delivery = std::move(prior);
+        } else if (auto ledger = weak.lock()) {
+            ledger->reconcile(shot, id, matches ? &original : nullptr);
+        }
+    }
+    if (!route.reserved) {
+        const char* error = "Partner collection resource limit";
+        if (delivery) {
+            auto receipt = std::make_shared<PostProcessingCompleteMessage>(DeviceTrace{});
+            receipt->shotID = shot;
+            receipt->identity.requestId = id;
+            receipt->status = PostProcessingStatus::Failed;
+            receipt->errorMessage = error;
+            delivery->complete(receipt, false);
+        } else if (auto ledger = weak.lock()) {
+            ledger->settle(shot, id, nullptr, error);
+        }
+        return admission;
+    }
+    // Only poll or release an acknowledged reservation. Never resubmit a
+    // shot after a transport error, even when the admission reply was lost.
+    if (delivery) delivery->local = true;
+    monitor(target.device().deviceID(), [peer, shot, id, owner, weak, delivery, done = false](bool active) mutable {
+        auto finish = [&](const std::string& error) {
+            if (!delivery) return;
+            auto receipt = std::make_shared<PostProcessingCompleteMessage>(DeviceTrace{});
+            receipt->shotID = shot;
+            receipt->identity.requestId = id;
+            if (!error.empty()) {
+                receipt->status = PostProcessingStatus::Failed;
+                receipt->errorMessage = error;
+            }
+            delivery->complete(receipt, false);
+            delivery.reset();
+        };
+        auto ledger = weak.lock();
+        if (active && ledger) {
+            if (done) return false;
+            try {
+                if (!peer->settled(shot, id, owner, false)) return false;
+                // Only receipt on the owner's steady clock counts.
+                if (delivery) finish({});
+                else {
+                    MetaData receipt;
+                    ledger->settle(shot, id, &receipt, {});
+                }
+                done = true;
+                return false;
+            } catch (...) {
+                finish("Remote collection route lost");
+                ledger->settle(shot, id, nullptr, "Remote collection route lost");
+            }
+        } else {
+            finish("Sequence collection released");
+            if (ledger) ledger->settle(shot, id, nullptr, "Sequence routing stopped");
+        }
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            try {
+                if (peer->settled(shot, id, owner, true)) return true;
+            } catch (...) {
+                // Release is idempotent, including a lost acknowledgement.
+            }
+        }
+        std::cerr << "Partner collection release failed for " << id << std::endl;
+        return true;
+    });
+    return admission;
+}
+
+PostProcessAdmission LocalPostProcessingManager::admitCollected(const ShotID& shot,
+    const DeviceID& owner, Engine::PostProcessRequest request, CollectionAdmission* route)
+{
+    if (owner.empty() || shot.parseID.shotType != Engine::ShotType::SequenceEntry || request.identity.requestId.empty())
+        return Admission::Unreachable;
+    if (route) *route = {};
+    const auto seqid = shot.parseID.sequenceEntryID.seqID;
+    const auto name = request.target().name();
+    Engine::PostProcessRequest local(Engine::PostProcessTarget(Engine::RawEventTargetDevice(deviceID), name),
+                                     request.options());
+    local.identity = request.identity;
+    local.identity.collection.reset();
+    local.identity.delivery.reset();
+    local.typedOptions = request.typedOptions;
+    PostProcessWorkItem item{name, shot, owner, local.options(), local.identity};
+    item.partnerFetch = true;
+    {
+        std::lock_guard lock(partnerMutex);
+        Invocation key{shot, local.identity.requestId, owner};
+        if (auto it = reservations.find(key); it != reservations.end()) {
+            if (route) {
+                route->original = it->second.original;
+                route->reserved = !request.identity.freshRoute;
+            }
+            return Admission::Duplicate;
+        }
+        std::erase_if(partnerRuns, [](auto& entry) { return entry.second.expired(); });
+        FinalKey runKey{seqid, {}, owner};
+        auto inputs = partnerRuns[runKey].lock();
+        if (!inputs && partnerRetention->usage().maxBytes) {
+            Engine::SequenceResult run;
+            // Only the accounting registry sees this private ID. It has a
+            // single timestamp namespace shared by all partner owners.
+            run.seqid = Engine::SequenceID::generateUniqueID(seqid.jobSourceID);
+            inputs = partnerRetention->begin(run, {});
+            if (inputs) partnerRuns[runKey] = inputs;
+        }
+        // A direct reservation request can fail before admission. Scheduler
+        // traffic always takes the ordinary admission path exactly once.
+        if (!inputs && !route) return Admission::Rejected;
+        std::shared_ptr<Engine::LocalPostProcessDelivery> original;
+        bool fresh = prepare(item, false, &local, &original);
+        if (!fresh && route) route->original = original->original;
+        if (!fresh && request.identity.freshRoute) return Admission::Duplicate;
+        if (inputs && (route || original->original.target() == local.target())) {
+            // Charge each invocation to the shared run, but release its bytes
+            // independently and isolate oversized options from earlier IDs.
+            auto ledger = std::make_shared<Engine::SequenceCollection>(inputs);
+            original->observe(shot, ledger, original->original.target(), false);
+            if (ledger->hasCapacity()) {
+                reservations.emplace(key, Reservation{inputs, ledger, original->original});
+                if (route) route->reserved = true;
+            }
+        }
+        if (!fresh) return Admission::Duplicate;
+    }
+    return enqueueShot(std::move(item));
+}
+
+bool LocalPostProcessingManager::settled(const ShotID& shot, const std::string& id, const DeviceID& owner, bool release)
+{
+    Reservation reservation;
+    {
+        std::lock_guard lock(partnerMutex);
+        auto it = reservations.find({shot, id, owner});
+        if (it == reservations.end()) {
+            if (release) return true;
+            throw std::runtime_error("Collection reservation unavailable");
+        }
+        reservation = it->second;
+        if (release) reservations.erase(it);
+    }
+    if (release) return true;
+    return reservation.ledger->receipt(shot, id, false).has_value();
+}
+
+void LocalPostProcessingManager::receiveProgress(const Engine::SequenceProgress& event,
+                                                  const Engine::SequenceInvocation& invocation)
+{
+    if (invocation.request.target.device().deviceID() != deviceID ||
+        (event.shotID && !Engine::detail::belongsTo(*event.shotID, event.seqid, event.index)))
+        throw std::invalid_argument("Inconsistent partner progress");
+    enqueueProgress(event, invocation);
+}
+
+void LocalPostProcessingManager::receiveFinal(std::shared_ptr<Engine::SequenceResult> view,
+    const DeviceID& owner, const Engine::SequenceInvocation& invocation)
+{
+    if (!view || owner.empty() || invocation.request.target.device().deviceID() != deviceID)
+        throw std::runtime_error("Wrong sequence destination");
+    Engine::detail::validatePartnerRows(*view);
+    if (view->rows) {
+        for (auto& row : *view->rows) {
+            for (auto& match : row.matches) {
+                if (match.status != "ok") continue;
+                Reservation reservation;
+                if (row.shotID) {
+                    std::lock_guard lock(partnerMutex);
+                    auto it = reservations.find({*row.shotID, match.requestId, owner});
+                    if (it != reservations.end() && invocation.request.collect &&
+                        it->second.original.target() == *invocation.request.collect)
+                        reservation = it->second;
+                }
+                auto actual = reservation.ledger ?
+                    reservation.ledger->receipt(*row.shotID, match.requestId, true) : std::nullopt;
+                if (actual) match = std::move(*actual);
+                else {
+                    match.result.reset();
+                    match.status = "failed";
+                    match.error = "Partner result unavailable";
+                }
+            }
+        }
+    }
+    auto inputs = Engine::SequenceRetention::bindPartner(*view,
+        [devices = std::weak_ptr(deviceCollection), owner](const ShotID& shot) {
+            auto collection = devices.lock();
+            std::shared_ptr<Device> device;
+            if (!collection || !collection->get(owner, device) || !device || ownerKey(device->getID()) != ownerKey(owner))
+                throw std::runtime_error("Shot owner unreachable");
+            auto result = sequencePeer(device)->readEntry(shot);
+            if (result && !result->jobOwner.empty() && ownerKey(result->jobOwner) != ownerKey(owner))
+                throw std::runtime_error("Unexpected shot owner");
+            return result;
+        });
+    enqueueSequence(view, owner, invocation);
+}
+
+std::optional<SequenceReply> LocalPostProcessingManager::reply(const Engine::SequenceID& id,
+                                                               const std::string& request, const DeviceID& owner)
+{
+    std::lock_guard lock(registryMutex);
+    auto it = finalRecords.find({id, request, owner});
+    if (it == finalRecords.end()) throw std::runtime_error("Sequence request unavailable");
+    if (!it->second) return {};
+    const auto& message = *it->second;
+    if (message.status == PostProcessingStatus::Failed && message.errorMessage.empty())
+        return SequenceReply{{}, "Partner analysis failed"};
+    return SequenceReply{message.results, message.errorMessage};
+}
+
+static void verifyPartnerShot(const ShotResult& shot)
+{
+    if (shot.loadedFromXml && !shot.verifiedXmlContext)
+        throw std::runtime_error("Measurement context unavailable after XML reload");
+    if (!Engine::detail::partnerShotContext(shot))
+        throw std::runtime_error("Partner measurement context unavailable (invalid data or embedded NUL)");
+}
+
+// A collected callback can run before the owner has a final snapshot.
+// Use the same live persistence lookup as ordinary shot processing, with
+// the full V3 identity and measurement encoding.
+std::shared_ptr<ShotResult> LocalPostProcessingManager::fetchCollected(const ShotID& shot)
+{
+    std::shared_ptr<ShotResult> result;
+    if (shot.parseID.shotType != Engine::ShotType::SequenceEntry || !persistenceManager ||
+        !persistenceManager->getShotResult(shot, result) || !result ||
+        Engine::detail::partnerIdentity(result->sid) != Engine::detail::partnerIdentity(shot) ||
+        (!result->jobOwner.empty() && ownerKey(result->jobOwner) != ownerKey(deviceID)))
+        throw std::runtime_error("Collected shot unavailable");
+    verifyPartnerShot(*result);
+    return result;
+}
+
+std::shared_ptr<ShotResult> LocalPostProcessingManager::readEntry(const ShotID& shot)
+{
+    const auto& entry = shot.parseID.sequenceEntryID;
+    std::shared_ptr<Engine::SequenceResult> view;
+    if (shot.parseID.shotType != Engine::ShotType::SequenceEntry || !persistenceManager ||
+        !persistenceManager->getSequenceResult(entry.seqID, view) || !view ||
+        Engine::detail::partnerIdentity(view->seqid) != Engine::detail::partnerIdentity(entry.seqID) ||
+        !view->shots.contains(entry.seqIndex) ||
+        Engine::detail::partnerIdentity(view->shots.at(entry.seqIndex)) != Engine::detail::partnerIdentity(shot))
+        throw std::runtime_error("Sequence shot unavailable");
+    auto result = view->loadShot(entry.seqIndex);
+    if (!result || Engine::detail::partnerIdentity(result->sid) != Engine::detail::partnerIdentity(shot) ||
+        (!result->jobOwner.empty() && ownerKey(result->jobOwner) != ownerKey(deviceID)))
+        throw std::runtime_error("Sequence shot identity mismatch");
+    verifyPartnerShot(*result);
+    return result;
+}
+
 }

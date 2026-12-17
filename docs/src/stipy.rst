@@ -922,8 +922,8 @@ shot:
 ``postProcess()`` call site.
 
 
-Local end-of-sequence analysis
-++++++++++++++++++++++++++++++
+End-of-sequence analysis
+++++++++++++++++++++++++
 
 Register a separate target on a local device. A sequence can run this callback
 without requesting any per-shot analysis. For example, an image mean can be
@@ -953,7 +953,7 @@ and runs ordinary ``postProcess`` requests as usual.
 
     postProcessSequence(postTarget("Analysis", "summary"), {"label": "saved"})
 
-The two declarations together produce one invocation. A unique local device
+The two declarations together produce one invocation. A unique device
 name resolves against the owner and its collection. A concrete device ID can
 disambiguate names. Requests with different targets or options run separately.
 Options are dictionaries with string keys and values made of strings, booleans,
@@ -1014,8 +1014,7 @@ its own snapshot of the finalized ``SequenceResult``. Use ``seqid``, ``canceled`
 ``sequence.sequenceTable``, ``outcomes`` and ``shots``. Join by ``SequenceIndex``
 including the repeat. Canceled and partial runs may lack shot IDs. A shot ID
 alone does not guarantee readable files. Use ``sequence.loadShot(index)`` inside
-the callback to load a saved shot on demand. Remote sequence requests are
-unsupported.
+the callback to load a saved shot on demand.
 
 The owner keeps the inputs available while callbacks are queued or running.
 Each callback releases its reader on return or exception. Stopping the queue
@@ -1047,6 +1046,144 @@ automatic retries.
 
 Run ``python examples/python/postProcess/sequence.py`` to simulate three points
 locally. The example prints a single dictionary with ``points`` equal to three.
+
+Analysis on a partner device
+++++++++++++++++++++++++++++
+
+Register the targets on the analysis device. Declare both directions before
+connecting the devices to their hubs. The sequence owner needs a direct route
+to the analysis device even if the last shot fails. The analysis device needs
+the reverse route to pull saved shots.
+
+.. code-block:: py
+
+    owner.addPartner(analysis.getID())
+    analysis.addPartner(owner.getID())
+    destination = RawEventTargetDevice(analysis.getID())
+    source = postTarget(destination, "mean")
+    summary = postTarget(destination, "summary")
+    plan.postProcessSequence(summary, collect=source, wait=2.0)
+
+Submit to the owner's scheduler. Request each image mean with
+``postProcess(source, options)`` in the timing function. For end-only
+analysis omit ``collect`` and use ``sequence.loadShot(index)`` inside the
+callback. The owner checks the saved files and the full ShotID before
+returning shot metadata. Both endpoints check the shot, parse and sequence
+timestamps and sources, including the entry index and repeat. Polls and
+releases must also match the owner and invocation ID. An unknown release
+does nothing. A missing partner, expired file or incomplete save
+raises ``ShotUnavailableError``. Read file-backed data before returning.
+
+Both endpoints need sequence protocol V3. An older manager can still accept
+ordinary V2 shot requests. Unsupported sequence targets, failed admissions and
+lost routes report errors. Subscribe on the owner for remote completions,
+including routing failures. The analysis device also publishes its local
+completion. Correlate these messages using the owner, sequence ID
+(including job source) and request ID. Different owners may use identical
+timestamps and request IDs. Use matching builds of V3 on both endpoints
+because the receipt, release and reply calls carry the owner explicitly.
+Collected callbacks can fetch a live shot over V3 before finalization.
+Lazy reads still require a saved entry in the owner's sequence record.
+
+For remote collection the owner coordinates waits and cancellation. The
+analysis device retains dictionaries locally. The owner polls for completion
+IDs independently of playback and sends the eligible IDs with the frozen
+snapshot. A result counts when the owner receives its ID. A callback that
+finishes just before the cutoff can therefore time out if its receipt arrives
+late. A zero wait includes only receipts already received at finalization.
+``wait=None`` has no deadline. A confirmed lost route settles the affected
+work. Cancel an outstanding wait on the owner if a partner stops responding.
+No callback is automatically retried.
+
+For the same owner, a repeated shot ID and invocation ID refer to the
+original target, key, options and ordinal. A retry for a different target
+produces no match there. A later retry for the correct target can still
+collect the original result. This applies to both V2 and V3 originals
+within the retry window. Active reservations retain their results independently.
+V3 preserves embedded NUL bytes in typed analysis strings, map keys,
+sequence request keys, final dictionary strings and keys, and scan
+override string values. Both live V3 fetches and lazy reads preserve
+measurement strings, including strings nested in vectors. Image metadata
+uses the same typed values as measurements. For example, a double gain
+keeps its full precision, and an empty region list stays distinct from
+an absent value or the literal string ``"()"``. This also applies inside
+nested metadata. Use matching V3 builds for images and streamed arrays.
+Older image encodings with text metadata or ambiguous pixel buffers
+and streams without an element type are unsupported.
+
+Use concrete values for measurements and metadata. The ``Number`` and
+``Any`` type selectors are not payloads. V3 rejects unsupported binary
+representations, including C++ ``signed char`` buffers that the legacy
+wire format would read as plain ``char``. Use ``unsigned char`` for raw
+bytes. Above the ORB transfer limit (2 MiB in the local configuration),
+V3 carries the element type separately from the byte stream for both
+pixels and numeric arrays. Multibyte streams require matching byte
+order and element widths. Incompatible or unknown types are unavailable.
+
+When the owner persists an array as a file, V3 returns its file ID.
+An image without cached pixels also retains its file reference. Read
+the bytes through the owner's file server using the image transfer
+helpers. A missing file or unavailable server can still fail at transfer
+time. File bytes alone do not specify a numeric type.
+
+What a partner can load
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Both a collected shot callback and a final callback using ``loadShot``
+read through the owner. While the owner retains the original inputs,
+V3 can return measurement groups, attributes, typed data and nested
+image metadata. Plain IDL text fields reject embedded NULs. These
+include measurement groups, both keys and values of shot attributes,
+device and job source names, scan variable names and groups, and
+status details. Length-delimited measurement strings can contain NULs.
+
+After release, an XML reload is more limited. The archive omits
+measurement groups, can shorten text and omits inline binary payloads.
+Both reads report unavailable measurement context before returning a
+shot unless the owner can verify all of the following.
+
+* Every original measurement group was empty. An empty group in the
+  reloaded record alone cannot establish this.
+* The original plain text was valid and matches the reload, including
+  attribute keys and values. Ordinary attributes such as ``roi=left``
+  can therefore survive reload.
+* Measurements contain no strings or inline binary values at any
+  depth. Numeric values, vectors of supported values, file references
+  and file-backed images with empty metadata can be read. Image
+  metadata keys are strings, including width and height keys.
+
+The owner's XML repository keeps this evidence in memory only. It
+records up to 4096 bytes of text per eligible save, counting repeated
+fields and one separator byte per field. Each of 16 buckets selected
+by the submission timestamp's nanosecond component keeps the 256
+latest eligible submission times. No pixels or shot objects are pinned
+by these records. A restart, eviction, changed file timestamp, missing
+record, oversized context or re-saving an XML reload prevents
+verification. This assumes the owner controls its archive files.
+Keep the inputs retained when analysis depends on these fields.
+
+The proxy rejects embedded NULs in partner shot names, request IDs,
+shot keys and legacy shot metadata strings before dispatch.
+
+Each analysis device applies its configured ``sequenceMaxRuns`` and
+``sequenceMaxBytes`` to partner collection. Zero disables that reservation
+budget. When a reservation cannot fit, the ordinary scheduler shot request
+still goes through admission once. The affected collection match reports
+a resource limit. An ambiguous admission failure never triggers a second
+submission.
+
+Partner dispatch and receipt polling run on separate workers per destination,
+created on demand and joined at shutdown. A slow peer can delay its own
+traffic. A failed poll settles that match as failed. The owner attempts
+idempotent release up to three times, including during shutdown. If all
+attempts fail, the owner logs the failure. A disconnect that loses an
+admission reply or prevents cleanup can retain capacity until the analysis
+manager stops. Transport calls must return for shutdown to finish.
+
+Run ``python examples/python/postProcess/partners.py`` to simulate the two
+roles on one local hub. It collects two image means per point. To distribute
+the roles, register each device on its own connected hub with the same
+partner declarations.
 
 Collecting local shot results
 +++++++++++++++++++++++++++++
@@ -1107,7 +1244,7 @@ A late result still serves longer waits. Neither this timeout nor canceling a
 wait stops a running callback. The shot execution watchdog is independent.
 Pending waits occupy neither the shot worker nor the final worker.
 
-On the analysis device, ``device.pendingCollections()`` lists waiting consumers
+On the manager coordinating the wait, ``device.pendingCollections()`` lists consumers
 with ``seqid``, ``requestId`` and outstanding match count ``pending``.
 ``device.cancelCollection(seqid, requestId)`` returns true if it canceled a
 pending wait, publishes a failed sequence completion and skips that callback.

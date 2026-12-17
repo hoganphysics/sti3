@@ -7,6 +7,7 @@
 #include <sti/utils/FileServer.h>
 #include <sti/utils/Image.h>
 
+#include "PartnerShotContext.h"
 #include "CerealArchives.h"
 #include <cereal/types/map.hpp>
 #include <cereal/types/string.hpp>
@@ -45,6 +46,92 @@ void deleteValueFiles(const STI::Utils::MixedValue& value,
 }
 } // namespace
 
+
+namespace STI::Engine::detail {
+
+bool partnerShotContext(const ShotResult& shot, std::string* xml)
+{
+    // NUL is a safe separator only after rejecting it in plain IDL fields.
+    // Retained measurements use length-delimited strings and typed buffers.
+    if (xml) xml->clear();
+    auto text = [xml](const std::string& value) {
+        if (value.find('\0') != std::string::npos) return false;
+        if (xml) {
+            if (value.size() >= 4096 - xml->size()) return false;
+            xml->append(value).push_back('\0');
+        }
+        return true;
+    };
+    auto device = [&](const Device::DeviceID& id) {
+        return text(id.getName()) && text(id.getAddress()) && text(id.getTargetServerID());
+    };
+    auto file = [&](const Utils::FileID& id) {
+        return text(id.filename) && text(id.path) && text(id.origin) && text(id.persistenceLocation);
+    };
+    auto pairs = [&](const auto& fields) {
+        for (const auto& [key, value] : fields)
+            if (!text(key) || !text(value)) return false;
+        return true;
+    };
+    auto record = [&](auto& self, const ShotResultRecord& r) -> bool {
+        if (!device(r.deviceID)) return false;
+        for (const auto& child : r.dependencies)
+            if (!self(self, child)) return false;
+        return true;
+    };
+    auto payload = [&](auto& self, const Utils::MixedValue& value) -> bool {
+        using Utils::MixedValueType;
+        switch (value.getType()) {
+        case MixedValueType::String:
+        case MixedValueType::Binary:
+            return !xml;
+        case MixedValueType::File:
+            return file(value.getFileID());
+        case MixedValueType::Image: {
+            auto image = value.getImage();
+            return image && file(image->getFileID()) && self(self, image->metaData.getMetaData());
+        }
+        case MixedValueType::Vector:
+            for (const auto& item : value.getVector())
+                if (!self(self, item)) return false;
+            break;
+        default:
+            break;
+        }
+        return true;
+    };
+
+    auto source = [&](const EngineJobSourceID& id) {
+        return text(id.user) && text(id.machine);
+    };
+    const auto& parse = shot.sid.parseID;
+    if (!source(shot.sid.jobSourceID) || !source(parse.jobSourceID) ||
+        !source(parse.sequenceEntryID.seqID.jobSourceID)) return false;
+    if (!device(shot.jobOwner) || !record(record, shot.shotResultRecord)) return false;
+    for (const auto& [id, fields] : shot.attributes)
+        if (!device(id) || !pairs(fields)) return false;
+    for (const auto& [id, versions] : shot.versions) {
+        if (!device(id)) return false;
+        for (const auto& v : versions)
+            if (!text(v.component) || !text(v.version) || !text(v.buildString) ||
+                !text(v.gitCommit) || !pairs(v.metadata)) return false;
+    }
+    for (const auto& m : shot.messages)
+        if (!device(m.getSourceID()) || !text(m.getName()) || !text(m.getMessage())) return false;
+
+    if (!shot.measurements) return false;
+    for (const auto& [id, measurements] : *shot.measurements) {
+        if (!device(id)) return false;
+        for (const auto& m : measurements) {
+            // Measurement::serialize omits the group entirely.
+            if (!m || !device(m->device()) || !text(m->groupName()) ||
+                (xml && !m->groupName().empty()) || !payload(payload, m->data())) return false;
+        }
+    }
+    return true;
+}
+
+} // namespace STI::Engine::detail
 
 ShotResult::ShotResult()
 : status(ShotResultStatus::Unknown)
@@ -97,6 +184,8 @@ void ShotResult::save(Archive& archive) const
 template<class Archive>
 void ShotResult::load(Archive& archive)
 {
+    loadedFromXml = true;
+    verifiedXmlContext = false;
     archive( 
         cereal::make_nvp("ShotID", sid),
         cereal::make_nvp("playTime", playTime),

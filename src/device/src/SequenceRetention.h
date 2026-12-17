@@ -23,6 +23,7 @@ struct SequenceAccess {
     std::map<ShotID, FileSizes> savedSizes;
     void verify(const ShotID& id, const FileSizes& files);
 
+    std::function<std::shared_ptr<ShotResult>(const ShotID&)> partnerRead;
     std::weak_ptr<Device::PersistenceManager> owner;
     std::weak_ptr<SequenceInputs> inputs;
     enum class Failure { None, Runs, Bytes };
@@ -56,6 +57,8 @@ public:
     SequenceRetention(size_t runs, uint64_t bytes) : maxRuns(runs), maxBytes(bytes) {}
     std::shared_ptr<SequenceInputs> begin(SequenceResult& result,
         const std::shared_ptr<Device::PersistenceManager>& owner);
+    static std::shared_ptr<SequenceInputs> bindPartner(SequenceResult& view,
+        std::function<std::shared_ptr<ShotResult>(const ShotID&)> read);
     void record(const ShotID& id, const std::shared_ptr<ShotResult>& shot,
         const std::shared_ptr<ShotRepository>& repository, const std::shared_ptr<ShotResult>& pin);
     bool contains(const ShotID& id);
