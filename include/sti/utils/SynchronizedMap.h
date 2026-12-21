@@ -157,7 +157,27 @@ public:
 	unsigned size() const;
 
 	bool add(const Key& key, T item);
+	bool addIfEqual(const Key& key, const T* expected, const T& item)
+	{
+		std::lock_guard lock(mapMutex);
+		auto it = items.find(key);
+		// A null expected pointer requires an absent key.
+		if (expected ? it == items.end() || it->second != *expected : it != items.end())
+			return false;
+		if (!policy || !policy->include(key) ||
+			(it != items.end() && !policy->replace(it->first, key)))
+			return false;
+		items.insert_or_assign(key, item);
+		pushAddEvent(key);
+		return true;
+	}
 	bool remove(const Key& key);
+	bool removeIfEqual(const Key& key, const T& expected)
+	{
+		std::lock_guard lock(mapMutex);
+		auto it = items.find(key);
+		return it != items.end() && it->second == expected && _remove(key);
+	}
 	
 	void cleanup();
 	void clear();

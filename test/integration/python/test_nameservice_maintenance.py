@@ -61,6 +61,69 @@ def _nameservice_data_size(service):
     return sum(path.stat().st_size for path in Path(service.datadir).glob("*.dat"))
 
 
+def test_late_target_gets_initial_binding_without_self_rebind(
+    sti_nameservice_address, spawned_sti_nameservice, stipy_modules
+):
+    if spawned_sti_nameservice is None:
+        pytest.skip("test requires a private naming tree")
+
+    stipy, devices = stipy_modules
+    config = stipy.Configuration()
+    config.set("NetworkHub", "SelfRebind", "false")
+    publisher = devices.NetworkDeviceHub(
+        stipy.HubID("LatePublisher", "localhost", 3), sti_nameservice_address, config
+    )
+    peer = devices.NetworkDeviceHub(
+        stipy.HubID("LatePeer", "localhost", 4), sti_nameservice_address, config
+    )
+    device_config = stipy.Configuration()
+    device_config.set("Device Name", "Simulated")
+    device_config.set("IP Address", "localhost")
+    device_config.set("Module", "5")
+    device_config.set("Target Server", stipy.DeviceID("LatePeer", "localhost", 4).getID())
+    device = devices.LocalDevice(device_config)
+    reverse = "STI/localhost/4/Hub::LatePeer/localhost/3/Hub::LatePublisher"
+    try:
+        assert publisher.addDevice(device)
+        publisher.run(False)
+        assert "LatePeer" not in publisher.printNetwork()
+        peer.run(False)
+        wait_for(
+            lambda: _hub_object_count(publisher.printNetwork(reverse)) == 1,
+            timeout_s=12.0,
+            describe=lambda: "missing deferred reverse binding under " + reverse,
+            diagnostics=publisher.printNetwork,
+        )
+    finally:
+        publisher.shutdown()
+        peer.shutdown()
+
+
+def test_periodic_rebind_publishes_under_connected_local_hub(
+    sti_nameservice_address, spawned_sti_nameservice, stipy_modules
+):
+    if spawned_sti_nameservice is None:
+        pytest.skip("test requires a private naming tree")
+
+    stipy, devices = stipy_modules
+    publisher = devices.NetworkDeviceHub(
+        stipy.HubID("Publisher", "localhost", 3), sti_nameservice_address, _self_rebind_config(stipy)
+    )
+    peer = devices.LocalDeviceHub(stipy.HubID("Peer", "localhost", 4))
+    reverse = "STI/localhost/4/Hub::Peer/localhost/3/Hub::Publisher"
+    try:
+        publisher.run(False)
+        # Connect after startup so only periodic rebind can create the reverse link.
+        assert publisher.connect(peer)
+        wait_for(
+            lambda: _hub_object_count(publisher.printNetwork(reverse)) == 1,
+            describe=lambda: "missing local peer reverse binding under " + reverse,
+            diagnostics=publisher.printNetwork,
+        )
+    finally:
+        publisher.shutdown()
+
+
 def test_unchanged_periodic_self_rebind_does_not_grow_nameservice_data(
     sti_nameservice_address,
     spawned_sti_nameservice,

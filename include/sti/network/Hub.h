@@ -52,6 +52,11 @@ public:
 
 	virtual void walk(HubNodeWalker& root, const HubTrace& trace) const = 0;
 
+	// Local disconnects carry the caller's identity. Remote proxies retain
+	// the ID-only wire operation. Wrappers identify their backing hub.
+	virtual const Hub& localIdentity() const { return *this; }
+	virtual bool removeHubFrom(const Hub& caller) { return removeHub(caller.getID()); }
+
 	static bool connect(const std::shared_ptr<Hub<ID, T>>& hub1, const std::shared_ptr<Hub<ID, T>>& hub2);
 
 //	static bool disconnect(const std::shared_ptr<Hub<ID, T>>& hub1, const std::shared_ptr<Hub<ID, T>>& hub2);

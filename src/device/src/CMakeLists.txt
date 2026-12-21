@@ -101,6 +101,7 @@ add_library(stidevice SHARED
     LocalMonitor.cpp
     LocalMonitorManager.cpp
     LocalDevice.cpp
+    LocalDeviceHub.cpp
     LocalDeviceHelpers.cpp
     LocalDeviceMessageDispatcher.cpp
     LocalDeviceMessageHandler.cpp

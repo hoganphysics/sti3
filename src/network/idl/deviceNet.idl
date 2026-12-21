@@ -69,6 +69,18 @@ module TNetwork
 		void walk(inout TNodeWalker root, in TDeviceHubTrace trace);
 	};
 
+	enum THubLifetime { Persistent, Transient };
+	struct THubPolicy
+	{
+		THubLifetime lifetime;
+		string incarnationID;
+	};
+
+	interface TDeviceHubWithPolicy : TDeviceHub
+	{
+		readonly attribute THubPolicy registrationPolicy;
+	};
+
 	interface TDeviceCollection
 	{
 		boolean add(in TDeviceID deviceID, in TDevice device);

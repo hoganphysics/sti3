@@ -58,6 +58,26 @@ public:
 	//! Connect another Hub to this Hub.
 	bool addHub(const HubID& id, const typename std::shared_ptr<Hub<ID, T>>& hub);
 	bool removeHub(const HubID& id);
+	bool removeHubFrom(const Hub<ID, T>& caller) override
+	{
+		const auto& id = caller.getID();
+		std::shared_ptr<Hub<ID, T>> installed;
+		// An absent or replaced caller is already disconnected here. Let
+		// it drop its own link, leaving the current peer untouched.
+		if (getHub(id, installed) && &installed->localIdentity() == &caller.localIdentity()) {
+			removeHubIfCurrent(id, installed);
+		}
+		return true;
+	}
+	bool addHubIfCurrent(const HubID& id, const std::shared_ptr<Hub<ID, T>>& expected,
+		const std::shared_ptr<Hub<ID, T>>& candidate)
+	{
+		return id != getID() && hubs.addIfEqual(id, expected ? &expected : nullptr, candidate);
+	}
+	bool removeHubIfCurrent(const HubID& id, const std::shared_ptr<Hub<ID, T>>& expected)
+	{
+		return hubs.removeIfEqual(id, expected);
+	}
 	bool getHub(const HubID& id, typename std::shared_ptr<Hub<ID, T>>& hub) const
 	{
 		return hubs.get(id, hub) && hub != nullptr;
@@ -487,17 +507,15 @@ bool STI::Network::LocalHub<ID, T>::distributeNodes(const HubID& targetHub)
 
 	std::shared_ptr<Hub<ID, T>> hub;				//target Hub reference
 
-	if (hubs.get(targetHub, hub) && hub != 0) {
+	if (!hubs.get(targetHub, hub) || !hub) return false;
 
-		//Distribute all nodes owned by this Hub to the target Hub
-		for (auto& id : nodeIDs) {
-			if (nodeDistributer.getNode(id, node) && node != 0 && newTrace.size() > 0) {
-				hub->distribute(id, node, newTrace, newTrace.first());
-			}
+	bool delivered = true;
+	for (auto& id : nodeIDs) {
+		if (nodeDistributer.getNode(id, node) && node) {
+			delivered &= hub->distribute(id, node, newTrace, newTrace.first());
 		}
 	}
-
-	return true;
+	return delivered;
 }
 
 
@@ -559,8 +577,9 @@ void STI::Network::LocalHub<ID, T>::disconnect(const HubID& hid)
 {
 	std::shared_ptr<Hub<ID, T>> hub;
 	
-	if (getHub(hid, hub) && hub != 0 && hub->removeHub( getID() )) {
-		removeHub(hid);
+	if (getHub(hid, hub) && hub->removeHubFrom(*this)) {
+		// A replacement may have taken this ID while the peer acknowledged removal.
+		removeHubIfCurrent(hid, hub);
 	}
 }
 

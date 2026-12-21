@@ -42,6 +42,7 @@ public:
 
     void setDevice(const std::shared_ptr<STI::Device::Device>& device);
     std::shared_ptr<STI::Device::Device> getDevice();
+    virtual std::shared_ptr<STI::Device::Device> currentDevice() const { return device_; }
 
 	    const STI::Device::DeviceID getID() const;
 	    std::vector<STI::Device::PartnerDeviceInfo> getPartnerDevices() const;

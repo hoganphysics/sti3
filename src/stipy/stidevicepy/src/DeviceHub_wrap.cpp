@@ -173,7 +173,14 @@ void init_DeviceHub(py::module& m)
         .def_readwrite("bindToTargetContexts", &NetworkDeviceHub::PersistenceOptions::bindToTargetContexts)
         ;
 
+    using STI::Network::HubLifetime;
+    py::enum_<HubLifetime>(m, "HubLifetime")
+        .value("Persistent", HubLifetime::Persistent)
+        .value("Transient", HubLifetime::Transient);
+
     py::class_<NetworkDeviceHub, std::shared_ptr<NetworkDeviceHub>>(m, "NetworkDeviceHub")
+        .def(py::init<const std::string&, const STI::Utils::Configuration&, HubLifetime>(),
+             py::arg("nameServiceAddress"), py::arg("config"), py::arg("lifetime"))
         .def(py::init<const std::string&>(), py::arg("nameServiceAddress") )
         .def(py::init<const std::string&, const STI::Utils::Configuration&>(), py::arg("nameServiceAddress"), py::arg("config") ) 
         .def(py::init<const STI::Utils::Configuration&>(), py::arg("config") ) 

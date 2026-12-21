@@ -56,13 +56,14 @@ void DevicePy::setDevice(const std::shared_ptr<STI::Device::Device>& device)
 
 std::shared_ptr<STI::Device::Device> DevicePy::getDevice()
 {
-    return device_;
+    return currentDevice();
 }
 
 const STI::Device::DeviceID DevicePy::getID() const
 {
-    if (device_ != 0) {
-        return device_->getID();
+    auto device = currentDevice();
+    if (device != 0) {
+        return device->getID();
     }
 
     STI::Device::DeviceID dummy;
@@ -71,10 +72,11 @@ const STI::Device::DeviceID DevicePy::getID() const
 
 std::vector<STI::Device::PartnerDeviceInfo> DevicePy::getPartnerDevices() const
 {
+    auto device = currentDevice();
     std::vector<STI::Device::PartnerDeviceInfo> partners;
 
-    if (device_ != 0) {
-        device_->getPartnerDevices(partners);
+    if (device != 0) {
+        device->getPartnerDevices(partners);
     }
 
     return partners;
@@ -82,26 +84,29 @@ std::vector<STI::Device::PartnerDeviceInfo> DevicePy::getPartnerDevices() const
 
 void DevicePy::kill()
 {
-    if (device_ != 0) {
-        return device_->kill();
+    auto device = currentDevice();
+    if (device != 0) {
+        return device->kill();
     }
 }
 
 bool DevicePy::refresh()
 {
-    if (device_ != 0) {
-        return device_->refresh();
+    auto device = currentDevice();
+    if (device != 0) {
+        return device->refresh();
     }
     return false;
 }
 
 std::shared_ptr<STI::Python::DeviceCollectionPy> DevicePy::getDeviceCollection()
 {
+    auto device = currentDevice();
     std::shared_ptr<STI::Device::DeviceCollection> collection;
     std::shared_ptr<STI::Python::DeviceCollectionPy> wrapper;
 
-    if (device_ != 0) {
-        device_->getCollection(collection);
+    if (device != 0) {
+        device->getCollection(collection);
     }
 
     if (collection != 0) {
@@ -113,10 +118,11 @@ std::shared_ptr<STI::Python::DeviceCollectionPy> DevicePy::getDeviceCollection()
 
 std::shared_ptr<STI::Device::DeviceMessageDispatcher> DevicePy::getMessageDispatcher()
 {
+    auto device = currentDevice();
     std::shared_ptr<STI::Device::DeviceMessageDispatcher> dispatcher;
     
-    if (device_ != 0) {
-        device_->getMessageDispatcher(dispatcher);
+    if (device != 0) {
+        device->getMessageDispatcher(dispatcher);
     }
 
     return dispatcher;
@@ -124,10 +130,11 @@ std::shared_ptr<STI::Device::DeviceMessageDispatcher> DevicePy::getMessageDispat
 
 std::shared_ptr<EventEngineScheduler> DevicePy::getEngineScheduler()
 {
+    auto device = currentDevice();
     std::shared_ptr<STI::Engine::EventEngineScheduler> scheduler;
 
-    if (device_ != 0) {
-        device_->getEngineScheduler(scheduler);
+    if (device != 0) {
+        device->getEngineScheduler(scheduler);
     }
     
     return scheduler;
@@ -135,11 +142,12 @@ std::shared_ptr<EventEngineScheduler> DevicePy::getEngineScheduler()
 
 std::shared_ptr<ChannelManagerPy> DevicePy::getChannelManager()
 {
+    auto device = currentDevice();
     std::shared_ptr<ChannelManager> manager;
     std::shared_ptr<ChannelManagerPy> wrapper;
 
-    if (device_ != 0) {
-        device_->getChannelManager(manager);
+    if (device != 0) {
+        device->getChannelManager(manager);
     }
 
     if (manager != 0) {
@@ -152,11 +160,12 @@ std::shared_ptr<ChannelManagerPy> DevicePy::getChannelManager()
 
 std::shared_ptr<AttributeManagerPy> DevicePy::getAttributeManager()
 {
+    auto device = currentDevice();
     std::shared_ptr<AttributeManager> manager;
     std::shared_ptr<AttributeManagerPy> wrapper;
 
-    if (device_ != 0) {
-        device_->getAttributeManager(manager);
+    if (device != 0) {
+        device->getAttributeManager(manager);
     }
 
     if (manager != 0) {
@@ -168,10 +177,11 @@ std::shared_ptr<AttributeManagerPy> DevicePy::getAttributeManager()
 
 std::shared_ptr<MonitorManagerPy> DevicePy::getMonitorManager()
 {
+    auto device = currentDevice();
     std::shared_ptr<MonitorManager> manager;
 
-    if (device_ != 0) {
-        device_->getMonitorManager(manager);
+    if (device != 0) {
+        device->getMonitorManager(manager);
     }
 
     if (manager != 0) {
@@ -183,11 +193,12 @@ std::shared_ptr<MonitorManagerPy> DevicePy::getMonitorManager()
 
 std::shared_ptr<PersistenceManagerPy> DevicePy::getPersistenceManager()
 {
+    auto device = currentDevice();
     std::shared_ptr<STI::Device::PersistenceManager> manager;
     std::shared_ptr<STI::Python::PersistenceManagerPy> wrapper;
 
-    if (device_ != 0) {
-        device_->getPersistenceManager(manager);
+    if (device != 0) {
+        device->getPersistenceManager(manager);
     }
 
     if (manager != 0) {
@@ -199,10 +210,11 @@ std::shared_ptr<PersistenceManagerPy> DevicePy::getPersistenceManager()
 
 std::shared_ptr<ProfileManager> DevicePy::getProfileManager()
 {
+    auto device = currentDevice();
     std::shared_ptr<ProfileManager> manager;
 
-    if (device_ != 0) {
-        device_->getProfileManager(manager);
+    if (device != 0) {
+        device->getProfileManager(manager);
     }
 
     return manager;
@@ -210,10 +222,11 @@ std::shared_ptr<ProfileManager> DevicePy::getProfileManager()
 
 std::shared_ptr<STI::Device::TaskManager> DevicePy::getTaskManager()
 {
+    auto device = currentDevice();
     std::shared_ptr<STI::Device::TaskManager> manager;
 
-    if (device_ != 0) {
-        device_->getTaskManager(manager);
+    if (device != 0) {
+        device->getTaskManager(manager);
     }
 
     return manager;
@@ -221,10 +234,11 @@ std::shared_ptr<STI::Device::TaskManager> DevicePy::getTaskManager()
 
 std::shared_ptr<STI::Device::LogManager> DevicePy::getLogManager()
 {
+    auto device = currentDevice();
     std::shared_ptr<LogManager> manager;
 
-    if (device_ != 0) {
-        device_->getLogManager(manager);
+    if (device != 0) {
+        device->getLogManager(manager);
     }
 
     return manager;
@@ -232,10 +246,11 @@ std::shared_ptr<STI::Device::LogManager> DevicePy::getLogManager()
 
 std::shared_ptr<STI::Device::VersionManager> DevicePy::getVersionManager()
 {
+    auto device = currentDevice();
     std::shared_ptr<VersionManager> manager;
 
-    if (device_ != 0) {
-        device_->getVersionManager(manager);
+    if (device != 0) {
+        device->getVersionManager(manager);
     }
 
     return manager;
@@ -243,8 +258,9 @@ std::shared_ptr<STI::Device::VersionManager> DevicePy::getVersionManager()
 
 std::vector<STI::Device::PostProcessingTargetInfo> DevicePy::getPostProcessingSequenceTargets()
 {
+    auto device = currentDevice();
     std::shared_ptr<STI::Device::PostProcessingManager> manager;
-    if (device_ != 0 && device_->getPostProcessingManager(manager) && manager != 0) {
+    if (device != 0 && device->getPostProcessingManager(manager) && manager != 0) {
         return manager->getPostProcessingSequenceTargets();
     }
 
@@ -253,8 +269,9 @@ std::vector<STI::Device::PostProcessingTargetInfo> DevicePy::getPostProcessingSe
 
 std::vector<STI::Device::PostProcessingTargetInfo> DevicePy::getPostProcessingTargets()
 {
+    auto device = currentDevice();
     std::shared_ptr<STI::Device::PostProcessingManager> manager;
-    if (device_ != 0 && device_->getPostProcessingManager(manager) && manager != 0) {
+    if (device != 0 && device->getPostProcessingManager(manager) && manager != 0) {
         return manager->getPostProcessingTargets();
     }
 
@@ -269,7 +286,8 @@ bool DevicePy::write(short channel, const pybind11::object& value)
 
 bool DevicePy::write(short channel, const MixedValuePy& valuepy)
 {
-    return (device_ != 0) && device_->write(channel, valuepy.getMixedValue());
+    auto device = currentDevice();
+    return (device != 0) && device->write(channel, valuepy.getMixedValue());
 }
 
 pybind11::object DevicePy::read(short channel)
@@ -285,9 +303,10 @@ pybind11::object DevicePy::read(short channel, const pybind11::object& value)
 
 pybind11::object DevicePy::read(short channel, const MixedValuePy& valuepy)
 {
+    auto device = currentDevice();
     MixedValue data;
 
-    bool success = (device_ != 0) && device_->read(channel, valuepy.getMixedValue(), data);
+    bool success = (device != 0) && device->read(channel, valuepy.getMixedValue(), data);
 
     if (success) {
         pybind11::gil_scoped_acquire acquire;
@@ -298,20 +317,22 @@ pybind11::object DevicePy::read(short channel, const MixedValuePy& valuepy)
 
 void DevicePy::stopRW()
 {
-    if (device_ != 0) {
-        device_->stopRW();
+    auto device = currentDevice();
+    if (device != 0) {
+        device->stopRW();
     }
 }
 
 pybind11::dict DevicePy::metadata() const
 {
+    auto device = currentDevice();
     pybind11::dict values;
 
-    if (device_ == 0) {
+    if (device == 0) {
         return values;
     }
 
-    const auto& metaData = device_->getMetaData();
+    const auto& metaData = device->getMetaData();
 
     if (!metaData.isType(MixedValueType::Vector)) {
         return values;
@@ -337,8 +358,9 @@ pybind11::dict DevicePy::metadata() const
 
 pybind11::object DevicePy::metadata(const std::string& key) const
 {
-    if (device_ != 0) {
-        MixedValuePy value(device_->getMetaData(key));
+    auto device = currentDevice();
+    if (device != 0) {
+        MixedValuePy value(device->getMetaData(key));
         return value.getValue_py();
     }
 
@@ -347,34 +369,38 @@ pybind11::object DevicePy::metadata(const std::string& key) const
 
 std::string DevicePy::getAttribute(const std::string& key)
 {
-    if (device_ != 0) {
-        return device_->getAttribute(key);
+    auto device = currentDevice();
+    if (device != 0) {
+        return device->getAttribute(key);
     }
     return "";
 }
 
 bool DevicePy::getAttribute(const std::string& key, std::shared_ptr<STI::Device::Attribute>& attribute)
 {
-    if (device_ != 0) {
-        return device_->getAttribute(key, attribute);
+    auto device = currentDevice();
+    if (device != 0) {
+        return device->getAttribute(key, attribute);
     }
     return false;
 }
 
 bool DevicePy::setAttribute(const std::string& key, const std::string& value)
 {
-    if (device_ != 0) {
-        return device_->setAttribute(key, value);
+    auto device = currentDevice();
+    if (device != 0) {
+        return device->setAttribute(key, value);
     }
     return false;
 }
 
 bool DevicePy::refreshAttribute(const std::string& key)
 {
+    auto device = currentDevice();
     std::shared_ptr<AttributeManager> manager;
 
-    if (device_ != 0) {
-        device_->getAttributeManager(manager);
+    if (device != 0) {
+        device->getAttributeManager(manager);
     }
 
     if (manager != 0) {
@@ -385,10 +411,11 @@ bool DevicePy::refreshAttribute(const std::string& key)
 
 void DevicePy::refreshAttributes()
 {
+    auto device = currentDevice();
     std::shared_ptr<AttributeManager> manager;
 
-    if (device_ != 0) {
-        device_->getAttributeManager(manager);
+    if (device != 0) {
+        device->getAttributeManager(manager);
     }
 
     if (manager != 0) {

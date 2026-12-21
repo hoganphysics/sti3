@@ -18,10 +18,9 @@ class LocalDeviceHub : public STI::Network::LocalHub<STI::Device::DeviceID, STI:
 {
 public:
 	
-	LocalDeviceHub(const STI::Network::HubID& hubID)
-	: STI::Network::LocalHub<STI::Device::DeviceID, STI::Device::Device>(hubID)
-	{
-	}
+	LocalDeviceHub(const STI::Network::HubID& hubID);
+
+	const std::string& incarnationID() const { return incarnation; }
 
 	bool addDevice(const typename std::shared_ptr<STI::Device::Device>& node)
 	{
@@ -35,6 +34,8 @@ public:
 		return removeNode(id);
 	}
 
+private:
+	const std::string incarnation;
 };
 
 } //Network

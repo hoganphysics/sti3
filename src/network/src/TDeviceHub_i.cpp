@@ -5,6 +5,7 @@
 
 #include "RemoteDevice.h"
 #include "RemoteDeviceHub.h"
+#include "NetworkDeviceHubWrapper.h"
 #include "NetworkConvert.h"
 #include "convert/Convert_HubNodeWalker.h"
 #include "generated/orbTypes.h"
@@ -18,8 +19,8 @@ using STI::TNetwork::TDeviceID;
 using STI::Network::convert;
 
 
-TDeviceHub_i::TDeviceHub_i(const std::shared_ptr<STI::Network::LocalDeviceHub>& hub)
-	: localHub(hub)
+TDeviceHub_i::TDeviceHub_i(const std::shared_ptr<STI::Network::LocalDeviceHub>& hub, bool transient)
+	: transient(transient), localHub(hub)
 {
 }
 
@@ -27,48 +28,108 @@ TDeviceHub_i::~TDeviceHub_i()
 {
 }
 
-::CORBA::Boolean TDeviceHub_i::addHub(const TDeviceHubID& hubID, ::STI::TNetwork::TDeviceHub_ptr hub)
+STI::TNetwork::THubPolicy* TDeviceHub_i::registrationPolicy()
 {
-	bool success = false;
-	std::shared_ptr<RemoteDeviceHub> remoteDeviceHub;
+	THubPolicy_var result = new THubPolicy;
+	result->lifetime = transient ? Transient : Persistent;
+	result->incarnationID = localHub->incarnationID().c_str();
+	return result._retn();
+}
 
-	//wrap the received TDeviceHub reference in RemoteDevice
-	if (!CORBA::is_nil(hub)) {
-		STI::TNetwork::TDeviceHub_var hub_var = STI::TNetwork::TDeviceHub::_duplicate(hub);
-		remoteDeviceHub = std::make_shared<RemoteDeviceHub>(hub_var);
+void TDeviceHub_i::acceptLinks(bool enabled)
+{
+	std::lock_guard lock(links);
+	accepting = enabled;
+}
+
+TDeviceHub_i::Peer TDeviceHub_i::snapshot(const ID& id)
+{
+	Peer current;
+	localHub->getHub(id, current);
+	return current;
+}
+
+// The shared proxy is the generation token. Never hold links during RPC.
+bool TDeviceHub_i::install(const ID& id, const Peer& expected, const Peer& candidate)
+{
+	std::lock_guard lock(links);
+	if (!accepting || publishing.count(id)) return false;
+	// Local connects also write the hub map without taking links. Compare
+	// and replace under the map lock so a concurrent local add always wins.
+	const bool changed = candidate ? localHub->addHubIfCurrent(id, expected, candidate)
+	                               : localHub->removeHubIfCurrent(id, expected);
+	if (changed && candidate != expected) published.erase(id);
+	return changed;
+}
+
+bool TDeviceHub_i::publish(const ID& id, const Peer& expected, const std::function<bool()>& bind, bool initialOnly)
+{
+	// A target ID alone cannot authorize a bind. Local wrappers carry their
+	// lifetime on the servant, while remote proxies cache the negotiated policy.
+	if (auto remote = std::dynamic_pointer_cast<RemoteDeviceHub>(expected)) {
+		if (!remote->permitsPublication()) return true;
+	}
+	else {
+		auto local = std::dynamic_pointer_cast<STI::Network::NetworkDeviceHubWrapper>(expected);
+		if (!local || local->servant().transient) return true;
 	}
 
-	if (localHub != 0 && remoteDeviceHub != 0) {
-
-		success = localHub->addHub(
-			convert<TDeviceHubID, STI::Network::HubID>(hubID),
-			remoteDeviceHub			
-		);
+	{
+		std::lock_guard lock(links);
+		if (!accepting || snapshot(id) != expected) return true;
+		if (initialOnly && published.count(id)) return true;
+		if (!publishing.insert(id).second) return true;
 	}
-	return success;
+	struct Release {
+		TDeviceHub_i& owner;
+		const ID& id;
+		~Release() {
+			std::lock_guard lock(owner.links);
+			owner.publishing.erase(id);
+		}
+	} release{*this, id};
+	// Keep the generation reserved during the naming call, without holding links.
+	// Skipped and failed binds must remain eligible on the next maintenance pass.
+	if (!bind()) return false;
+	std::lock_guard lock(links);
+	published.insert(id);
+	return true;
+}
+
+::CORBA::Boolean TDeviceHub_i::addHub(const TDeviceHubID& hubID, TDeviceHub_ptr hub)
+{
+	if (!localHub || CORBA::is_nil(hub)) return false;
+	const auto id = convert<TDeviceHubID, ID>(hubID);
+	auto previous = snapshot(id);
+	TDeviceHub_var ref = STI::TNetwork::TDeviceHub::_duplicate(hub);
+	auto candidate = std::make_shared<RemoteDeviceHub>(ref);
+	if (!id.isValid() || candidate->getID() != id) return false;
+	auto old = std::dynamic_pointer_cast<RemoteDeviceHub>(previous);
+	if (previous && !old) {
+		// A reciprocal wire add must preserve the local disconnect path.
+		// Check the servant outside links and acknowledge only that generation.
+		using STI::Network::NetworkDeviceHubWrapper;
+		auto local = std::dynamic_pointer_cast<NetworkDeviceHubWrapper>(previous);
+		TDeviceHub_var installed;
+		if (!local || candidate->incarnationID() != local->servant().localHub->incarnationID() ||
+			!NetworkDeviceHubWrapper::getTDeviceHubReference(local, installed) ||
+			!installed->_is_equivalent(hub)) return false;
+		std::lock_guard lock(links);
+		return accepting && snapshot(id) == previous;
+	}
+	if (old && !old->sameInstance(*candidate) && old->ping()) {
+		// Never let a late add overwrite an already live incarnation.
+		return false;
+	}
+	return install(id, previous, candidate);
 }
 
 ::CORBA::Boolean TDeviceHub_i::removeHub(const TDeviceHubID& hubID)
 {
-	bool success = false;
-	if (localHub != 0) {
-
-		//If this is a RemoteHub stored locally, then this TDeviceHub_i is its owner.
-		//Attempt to resolve the RemoteDeviceHub and disable it to free references.
-		std::shared_ptr<STI::Network::DeviceHub> hub;
-		if (localHub->getHub(convert<TDeviceHubID, STI::Network::HubID>(hubID), hub) && hub != 0) {
-			auto remoteHub = std::dynamic_pointer_cast<RemoteDeviceHub>(hub);
-
-			if (remoteHub != 0) {
-				remoteHub->disable();
-			}
-		}
-
-		success = localHub->removeHub(
-			convert<TDeviceHubID, STI::Network::HubID>(hubID)
-		);
-	}
-	return success;
+	// The wire request identifies no incarnation. Acknowledge an existing
+	// link without removing a possible replacement. Refresh reaps stale
+	// proxies, and local disconnects use NetworkDeviceHubWrapper directly.
+	return snapshot(convert<TDeviceHubID, ID>(hubID)) != nullptr;
 }
 
 ::CORBA::Boolean TDeviceHub_i::refreshNetwork(const TDeviceHubTrace& trace)
