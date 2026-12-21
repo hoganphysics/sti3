@@ -99,6 +99,13 @@ STI::Engine::PostProcessAdmission RemotePostProcessingManager::admit(const std::
     if (!CORBA::is_nil(remote)) {
         try {
             validateShot(name, identity, options);
+            if (identity.preview.cursor.order) {
+                try {
+                    return fromWire(remote->admitShotV5(name.c_str(), convert<ShotID, TShotID>(shotID),
+                        convert<DeviceID, TDeviceID>(owner), convert<MixedValue, TMixedValue>(options.getMetaData()),
+                        toWire(identity), toWire(identity.preview)));
+                } catch (const CORBA::BAD_OPERATION&) {} // Legacy peer, no preview.
+            }
             return fromWire(remote->admitV2(name.c_str(), convert<ShotID, TShotID>(shotID),
                 convert<DeviceID, TDeviceID>(owner), convert<MixedValue, TMixedValue>(options.getMetaData()),
                 toWire(identity)));
@@ -136,6 +143,14 @@ TPostProcessingManager_var RemotePostProcessingManager::sequenceRef() const
     return remote;
 }
 
+Engine::AnalysisCursor RemotePostProcessingManager::analysisCursor() const
+{
+    try {
+        TAnalysisCursor_var cursor = sequenceRef()->analysisCursor();
+        return {cursor->incarnation.in(), cursor->runOrder};
+    } catch (const CORBA::Exception&) { return {}; }
+}
+
 bool RemotePostProcessingManager::supportsSequences() const
 {
     auto remote = sequenceRef();
@@ -166,7 +181,13 @@ Engine::PostProcessAdmission RemotePostProcessingManager::admitCollected(
     auto options = r.typedOptions ? Engine::AnalysisValue{*r.typedOptions} : Engine::AnalysisValue{};
     auto metadata = convert<MixedValue, TMixedValue>(r.options().getMetaData());
     encodeSequenceStrings(r.options().getMetaData(), metadata);
-    TAdmissionV3_var reply = sequenceRef()->admitV3(r.target().name().c_str(), convert<ShotID, TShotID>(sid),
+    auto remote = sequenceRef();
+    TAdmissionV3_var reply;
+    if (r.identity.preview.cursor.order && remote->sequenceVersion() >= 5)
+        reply = remote->admitCollectedV5(r.target().name().c_str(), convert<ShotID, TShotID>(sid),
+            convert<DeviceID, TDeviceID>(owner), metadata, toWire(r.identity), toWire(options),
+            route != nullptr, r.identity.freshRoute, toWire(r.identity.preview));
+    else reply = remote->admitV3(r.target().name().c_str(), convert<ShotID, TShotID>(sid),
         convert<DeviceID, TDeviceID>(owner), metadata,
         toWire(r.identity), toWire(options), route != nullptr, r.identity.freshRoute);
     if (route) {
@@ -225,11 +246,17 @@ std::optional<Device::SequenceReply> RemotePostProcessingManager::reply(
     sequenceText(id);
     TMixedValue_var results;
     CORBA::String_var error;
-    if (!remote->replyV3(convert<Engine::SequenceID, TSequenceID>(seqid), id.c_str(), convert<DeviceID, TDeviceID>(owner),
+    DeviceID executor;
+    if (remote->sequenceVersion() >= 5) {
+        TDeviceID_var actual;
+        if (!remote->replyV5(convert<Engine::SequenceID, TSequenceID>(seqid), id.c_str(),
+            convert<DeviceID, TDeviceID>(owner), results.out(), error.out(), actual.out())) return {};
+        executor = convert<TDeviceID, DeviceID>(actual.in());
+    } else if (!remote->replyV3(convert<Engine::SequenceID, TSequenceID>(seqid), id.c_str(), convert<DeviceID, TDeviceID>(owner),
                          results.out(), error.out())) return {};
     auto data = convert<TMixedValue, MixedValue>(results.in());
     decodeSequenceValue(results.in(), data);
-    return Device::SequenceReply{MetaData(data), error.in()};
+    return Device::SequenceReply{MetaData(data), error.in(), executor};
 }
 
 static std::shared_ptr<Engine::ShotResult> readPartnerShot(TPostProcessingManager_ptr remote,

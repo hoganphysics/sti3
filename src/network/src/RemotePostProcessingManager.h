@@ -53,6 +53,7 @@ public:
     void stop() override;
 
     bool ping() const;
+    Engine::AnalysisCursor analysisCursor() const override;
     std::vector<STI::Device::PostProcessingTargetInfo> getPostProcessingSequenceTargets() const override;
 
 private:

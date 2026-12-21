@@ -6,6 +6,10 @@ from stipy.stipybase.stipybase import DeviceID
 from typing import Callable
 
 def addListener(self, type: DeviceMessageType, sourceDeviceID: DeviceID, listenerName: str, handler: Callable) :
+    if type == DeviceMessageType.AnalysisPreview:
+        return self.__addAnalysisPreviewListener(sourceDeviceID, listenerName, handler)
+    if type == DeviceMessageType.SequenceAnalysisUpdate:
+        return self.__addSequenceUpdateListener(sourceDeviceID, listenerName, handler)
     if type == DeviceMessageType.SequencePostProcessingComplete:
         return self.__addSequenceCompleteListener(sourceDeviceID, listenerName, handler)
     if type == DeviceMessageType.Refresh:

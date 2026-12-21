@@ -8,9 +8,11 @@
 #include "RemoteDevice.h"
 #include "RemotePostProcessingManager.h"
 #include "TDevice_i.h"
+#include "convert/Convert_DeviceMessage.h"
 #include "convert/Convert_SequenceAnalysis.h"
 #include "NetworkConvert.h"
 #include "../device/fileholder_tests_support.h"
+#include <sti/device/DeviceMessageReceiver.h>
 #include <sti/LocalDevice.h>
 #include <sti/utils/Image.h>
 #include <sti/utils/VirtualFileHolder.h>
@@ -53,6 +55,92 @@ bool eventually(Predicate ready)
         std::this_thread::sleep_for(5ms);
     }
     return false;
+}
+
+TEST_CASE("Sequence display survives the device message relay", "[network][sequencepeer][display]")
+{
+    DeviceID owner("owner", "localhost", 1);
+    DeviceID target("analysis", "localhost", 2);
+    auto update = std::make_shared<SequenceAnalysisUpdateMessage>(DeviceTrace(target));
+    update->owner = owner;
+    update->seqid = SequenceID::generateUniqueID({"user", "machine"});
+    update->requestId = "request-23";
+    update->targetName = "summary";
+    update->run = "partial";
+    update->collection = "partial";
+    update->analysis = "success";
+    update->finished = 3;
+    update->total = 3;
+    std::string label("left\0right", 10);
+    update->results.addMetaData("label", label);
+    std::shared_ptr<DeviceMessage> base = update;
+    STI::TNetwork::TAnyMessage wire;
+    REQUIRE(STI::Network::convert(base, wire));
+    std::shared_ptr<DeviceMessage> restored;
+    REQUIRE(STI::Network::convert(wire, restored));
+    auto result = std::dynamic_pointer_cast<SequenceAnalysisUpdateMessage>(restored);
+    REQUIRE(result);
+    CHECK(result->originalSourceID() == target);
+    CHECK(result->owner == owner);
+    CHECK(result->seqid == update->seqid);
+    CHECK(result->seqid.jobSourceID.user == "user");
+    CHECK(result->seqid.jobSourceID.machine == "machine");
+    CHECK(result->requestId == update->requestId);
+    CHECK(result->run == "partial");
+    CHECK(result->collection == "partial");
+    CHECK(result->analysis == "success");
+    CHECK(result->total == 3);
+    CHECK(result->finished == 3);
+    CHECK(result->results.getMetaData("label").getString() == label);
+}
+
+TEST_CASE("Analysis previews keep owner admission and full partner identities", "[network][sequencepeer][display]")
+{
+    DeviceID owner("owner", "localhost", 1, "root");
+    DeviceID target("analysis", "localhost", 2, "other");
+    CHECK_FALSE(sameAnalysisDevice(target, DeviceID("analysis", "localhost", 2, "root")));
+    auto event = std::make_shared<AnalysisPreviewMessage>(DeviceTrace(target));
+    event->route = {{"epoch", (1ULL << 60) + 3}, target, ""};
+    event->state.owner = owner;
+    event->state.requestId = "post/2";
+    event->state.targetName = "mean";
+    event->state.analysis = "failed";
+    event->state.errorMessage = "bad data";
+    event->state.seqid = SequenceID::generateUniqueID({"user", "host"});
+    event->key = std::string("a\0b", 3);
+    SECTION("repeated shot") {
+        event->ordinal = 2;
+        event->shot = ShotID::generateUniqueID(ParseID::generateUniqueID({"parse", "node"},
+            SequenceEntryID(event->state.seqid, SequenceIndex(1, 4))), {"play", "engine"});
+    }
+    SECTION("standalone shot") {
+        event->shot = ShotID::generateUniqueID(ParseID::generateUniqueID(EngineJobSourceID{}), {});
+    }
+    SECTION("pending sequence") {
+        event->state.analysis = "pending";
+        event->state.finished = 3;
+        event->state.total = 3;
+        event->state.collection = "waiting";
+        event->key.reset();
+    }
+    STI::TNetwork::TAnyMessage wire;
+    std::shared_ptr<DeviceMessage> base = event, restored;
+    REQUIRE(STI::Network::convert(base, wire));
+    REQUIRE(STI::Network::convert(wire, restored));
+    auto result = std::dynamic_pointer_cast<AnalysisPreviewMessage>(restored);
+    REQUIRE(result);
+    CHECK(sameAnalysisDevice(result->state.owner, owner));
+    CHECK(sameAnalysisDevice(result->route.target, target));
+    CHECK(result->route.cursor.incarnation == "epoch");
+    CHECK(result->route.cursor.order == event->route.cursor.order);
+    CHECK(result->key == event->key);
+    CHECK(result->ordinal == event->ordinal);
+    CHECK(result->state.analysis == event->state.analysis);
+    CHECK(result->state.errorMessage == event->state.errorMessage);
+    CHECK(result->state.collection == event->state.collection);
+    REQUIRE(bool(result->shot) == bool(event->shot));
+    if (event->shot)
+        CHECK(STI::Engine::detail::partnerIdentity(*result->shot) == STI::Engine::detail::partnerIdentity(*event->shot));
 }
 
 TEST_CASE("Sequence V3 keeps typed options and failed repeated entries", "[network][sequencepeer]")
@@ -163,6 +251,10 @@ TEST_CASE("Sequence partners share one admission and independently freeze result
     RawEventTargetDevice target(analysis->getID());
     PostProcessRequest shot(PostProcessTarget(target, "mean"), {});
     shot.identity = {"roi", 7, "upper"};
+    shot.identity.preview = {origin->nextAdmission(), analysis->getID(), ""};
+    auto remoteCursor = managerFor<RemotePostProcessingManager>(ownerProxy)->analysisCursor();
+    CHECK(remoteCursor.incarnation == shot.identity.preview.cursor.incarnation);
+    CHECK(remoteCursor.order == shot.identity.preview.cursor.order);
     auto ledger = inputs->collection(shot.target());
     ledger->expect(sid, shot);
     shot.identity.collection = ledger;
@@ -206,6 +298,14 @@ TEST_CASE("Sequence partners share one admission and independently freeze result
     auto final = origin->sequenceOutcome(view->seqid, "all");
     INFO(final->errorMessage);
     REQUIRE(final->status == PostProcessingStatus::Success);
+    auto actual = managerFor<LocalPostProcessingManager>(analysis)->outcome(sid, "roi");
+    REQUIRE(actual);
+    CHECK(actual->identity.preview.cursor.incarnation == remoteCursor.incarnation);
+    CHECK(actual->identity.preview.cursor.order == remoteCursor.order);
+    CHECK(sameAnalysisDevice(actual->identity.preview.target, analysis->getID()));
+    auto reply = peer->reply(view->seqid, "all", owner->getID());
+    REQUIRE(reply);
+    CHECK(sameAnalysisDevice(reply->executor, analysis->getID()));
     CHECK(final->results.getMetaData("mean").getDouble() == 3.5);
     REQUIRE(eventually([&] { return pm->sequenceRetentionUsage().pendingRuns == 0; }));
     // A duplicate final must not rerun the callback after release.
@@ -227,8 +327,15 @@ TEST_CASE("Sequence routing reports old peers, missing routes and lost replies",
     };
     struct Lost : STI::TNetwork::TPostProcessingManager_i {
         using TPostProcessingManager_i::TPostProcessingManager_i;
+        CORBA::UShort sequenceVersion() override { return 3; }
         CORBA::Boolean replyV3(const STI::TNetwork::TSequenceID&, const char*, const STI::TNetwork::TDeviceID&,
             STI::TNetwork::TMixedValue_out, CORBA::String_out) override { throw CORBA::TRANSIENT(); }
+    };
+    struct LostV5 : STI::TNetwork::TPostProcessingManager_i {
+        using TPostProcessingManager_i::TPostProcessingManager_i;
+        CORBA::Boolean replyV5(const STI::TNetwork::TSequenceID&, const char*, const STI::TNetwork::TDeviceID&,
+            STI::TNetwork::TMixedValue_out, CORBA::String_out, STI::TNetwork::TDeviceID_out) override
+        { throw CORBA::TRANSIENT(); }
     };
     struct Route : RemoteDevice {
         Route() : RemoteDevice(STI::TNetwork::TDevice::_nil()) {}
@@ -257,6 +364,10 @@ TEST_CASE("Sequence routing reports old peers, missing routes and lost replies",
         servant.reset(new Lost(analysis));
         expected = "route lost";
     }
+    SECTION("V5 partner lost after admission") {
+        servant.reset(new LostV5(analysis));
+        expected = "route lost";
+    }
     SECTION("unknown target") {
         servant.reset(new STI::TNetwork::TPostProcessingManager_i(analysis));
         expected = "Unknown sequence target";
@@ -279,6 +390,64 @@ TEST_CASE("Sequence routing reports old peers, missing routes and lost replies",
     CHECK(outcome->status == PostProcessingStatus::Failed);
     CHECK(outcome->errorMessage.find(expected) != std::string::npos);
     CHECK(eventually([&] { return retention->usage().pendingRuns == 0; }));
+}
+
+TEST_CASE("Remote submissions preserve GUI and attached sequence analysis", "[network][sequencepeer][display]")
+{
+    struct Simulation : LocalDevice {
+        using LocalDevice::LocalDevice;
+        bool writeChannel(short, const MixedValue&) override { return true; }
+    };
+    fileholder_test_support::TempDir dir;
+    STI::Utils::Configuration config;
+    config.set("PersistenceManager", "root path", dir.path.string());
+    config.set("EngineManager", "Engine Count", 1);
+    auto device = std::make_shared<Simulation>("Analysis", "localhost", 1, "root", config);
+    device->addOutputChannel(0, MixedValueType::Double, "out");
+    device->addPostProcessingTarget("mean", [](auto, auto) {
+        MetaData value;
+        value.addMetaData("mean", 2.5);
+        return value;
+    });
+    device->addPostProcessingSequenceTarget("summary", [](auto view, auto options) {
+        MetaData result;
+        result.addMetaData("mean", view->rows->at(0).matches.at(0).result.value().getMetaData("mean"));
+        result.addMetaData("label", std::get<std::string>(options.at("label").value));
+        return result;
+    });
+    DeviceServant servant(new STI::TNetwork::TDevice_i(device));
+    auto proxy = std::make_shared<RemoteDevice>(servant.getRefVar());
+    std::shared_ptr<EventEngineScheduler> scheduler;
+    REQUIRE(proxy->getEngineScheduler(scheduler));
+    auto manager = managerFor<LocalPostProcessingManager>(device);
+    auto plan = std::make_shared<Sequence>(SequenceType::Closed);
+    SequenceIndex index(0, 0);
+    plan->addEntry(index, {});
+    auto group = std::make_shared<RawEventGroup>("root", "");
+    group->addEvent(RawEventTarget(device->getID(), 0), 10000000., MixedValue(1.0), RawEventType::Play);
+    PostProcessTarget source(RawEventTargetDevice(device->getID()), "mean");
+    group->addPostProcessRequest(source, {}, StackTrace());
+    SequenceAnalysis request{PostProcessTarget("Analysis", "summary")};
+    request.options["label"].value = std::string("image");
+    request.key = "left";
+    request.collect = source;
+    request.wait = 4.0;
+    SECTION("GUI timing declaration") { group->postProcessSequence(request); }
+    SECTION("Python plan before submission") { plan->postProcessSequence(request); }
+    ShotConfig configShot;
+    auto id = scheduler->addSequence(plan, configShot.jobSourceID).seqid;
+    auto shot = scheduler->createShot(configShot, group);
+    auto parsed = scheduler->parse(shot, SequenceEntryID(id, index));
+    REQUIRE(eventually([&] { return scheduler->getStatus(parsed.pid) == EngineJobStatus::Completed; }));
+    auto played = scheduler->play(parsed.pid, configShot.jobSourceID);
+    REQUIRE(eventually([&] { return scheduler->getStatus(played.sid) == EngineJobStatus::Completed; }));
+    REQUIRE(eventually([&] { return manager->sequenceOutcome(id, "sequence-1"); }));
+    auto result = manager->sequenceOutcome(id, "sequence-1");
+    INFO(result->errorMessage);
+    REQUIRE(result->status == PostProcessingStatus::Success);
+    CHECK(result->key == "left");
+    CHECK(result->results.getMetaData("label").getString() == "image");
+    CHECK(result->results.getMetaData("mean").getDouble() == 2.5);
 }
 
 TEST_CASE("Remote wait cancellation allows the next acquisition and releases its pins",
@@ -317,6 +486,23 @@ TEST_CASE("Remote wait cancellation allows the next acquisition and releases its
     auto origin = managerFor<LocalPostProcessingManager>(owner);
     RawEventTargetDevice target(analysis->getID());
     PostProcessTarget source(target, "mean"), summary(target, "summary");
+    using Preview = std::shared_ptr<AnalysisPreviewMessage>;
+    auto final = std::make_shared<std::promise<Preview>>();
+    auto failure = std::make_shared<std::promise<Preview>>();
+    auto shotResult = std::make_shared<std::promise<Preview>>();
+    std::shared_ptr<DeviceMessageReceiver> receiver;
+    REQUIRE(owner->getMessageReceiver(receiver));
+    receiver->addListener<AnalysisPreviewMessage>(owner->getID(), "remote sequence",
+        [final, failure](const Preview& event) {
+            if (event->shot) return;
+            if (event->state.analysis == "success") final->set_value(event);
+            if (event->state.analysis == "failed") failure->set_value(event);
+        });
+    REQUIRE(analysis->getMessageReceiver(receiver));
+    receiver->addListener<AnalysisPreviewMessage>(analysis->getID(), "remote shot",
+        [shotResult](const Preview& event) {
+            if (event->shot) shotResult->set_value(event);
+        });
     auto run = [&](bool collect) {
         ShotConfig shotConfig;
         auto group = std::make_shared<RawEventGroup>("root", "");
@@ -345,6 +531,24 @@ TEST_CASE("Remote wait cancellation allows the next acquisition and releases its
     CHECK(origin->cancelCollection(first, "sequence-1"));
     unblock->set_value();
     REQUIRE(eventually([&] { return origin->sequenceOutcome(first, "sequence-1"); }));
+    auto receive = [&](auto promise) -> Preview {
+        auto future = promise->get_future();
+        REQUIRE(future.wait_for(5s) == std::future_status::ready);
+        auto event = future.get();
+        CHECK(sameAnalysisDevice(event->state.owner, owner->getID()));
+        CHECK(sameAnalysisDevice(event->route.target, analysis->getID()));
+        CHECK(event->route.diagnostic.empty());
+        CHECK(event->route.cursor.incarnation == origin->analysisCursor().incarnation);
+        return event;
+    };
+    auto newer = receive(final);
+    auto older = receive(failure);
+    auto shotEvent = receive(shotResult);
+    CHECK(newer->state.seqid == second);
+    CHECK(older->state.seqid == first);
+    CHECK(shotEvent->shot->parseID.sequenceEntryID.seqID == first);
+    CHECK(older->route.cursor.order < shotEvent->route.cursor.order);
+    CHECK(shotEvent->route.cursor.order < newer->route.cursor.order);
     CHECK(origin->sequenceOutcome(first, "sequence-1")->status == PostProcessingStatus::Failed);
     std::shared_ptr<PersistenceManager> pm;
     REQUIRE(owner->getPersistenceManager(pm));

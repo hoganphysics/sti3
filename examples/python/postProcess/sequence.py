@@ -34,6 +34,10 @@ def main():
     device = Simulation("Analysis", "localhost", 0, "root")
     device.addOutputChannel(0, sti.MixedValueType.Double, "simulated")
     progress = Queue()
+    display = Queue()
+    device.getMessageReceiver().addListener(
+        sti.DeviceMessageType.SequenceAnalysisUpdate, device.getID(), "display", display.put
+    )
 
     def on_entry(event, options):
         # Hand off to the display thread. No shot data needs to be loaded here.
@@ -74,6 +78,15 @@ def main():
     assert message.seqid == run.seqid
     assert message.status == sti.PostProcessingStatus.Success, message.errorMessage
     assert message.results == {"points": 3}
+    updates = []
+    while not updates or updates[-1].analysis not in ("success", "failed"):
+        updates.append(display.get(timeout=5))
+    assert [m.finished for m in updates if m.run == "acquiring"] == [1, 2, 3]
+    assert any(m.run == "completed" and m.analysis == "pending" for m in updates)
+    assert all(m.collection == "off" and m.requestId == message.requestId for m in updates)
+    assert updates[-1].results == message.results
+    assert updates[-1].analysis == "success"
+    assert display.empty() and completed.empty() and progress.empty()
     print(message.results)
 
 

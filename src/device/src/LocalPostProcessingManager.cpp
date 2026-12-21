@@ -14,6 +14,7 @@
 
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <exception>
@@ -84,8 +85,15 @@ PostProcessingTargetBuilder LocalPostProcessingManager::addPostProcessingTarget(
     }, description);
 }
 
+bool LocalPostProcessingManager::isIsolatedTarget(const std::string& name) const
+{
+    std::lock_guard lock(registryMutex);
+    auto it = targets.find(name);
+    return it != targets.end() && it->second.isolated;
+}
+
 PostProcessingTargetBuilder LocalPostProcessingManager::addTypedTarget(
-    const std::string& name, TypedFunction function, const std::string& description)
+    const std::string& name, TypedFunction function, const std::string& description, bool isolated)
 {
     // Both copying and destroying a Python capture can acquire the GIL.
     // Swap handles so a replaced callback is released after unlocking.
@@ -95,14 +103,21 @@ PostProcessingTargetBuilder LocalPostProcessingManager::addTypedTarget(
         std::unique_lock<std::mutex> lock(registryMutex);
         TargetEntry& entry = targets[name];
         entry.function.swap(callback);
+        entry.isolated = isolated;
         entry.info.name = name;
         entry.info.description = description;
         entry.info.options.clear();   //re-registering a name resets its option hints
         info = &entry.info;
-        if (!stopped && !worker.joinable()) {
-            // If the second launch fails, keep the idle watchdog for a retry.
+        if (!stopped && launched < current.workers) {
+            // Slots never move after launch. On a partial startup failure no
+            // admission is possible until registration retries the missing threads.
+            if (slots.empty()) slots.resize(current.workers);
             if (!watchdog.joinable()) watchdog = std::thread(managerWorker(this, [this] { watch(); }));
-            worker = std::thread(managerWorker(this, [this] { work(); }));
+            while (launched < slots.size()) {
+                auto& slot = slots[launched];
+                slot.worker = std::thread(managerWorker(this, [this, &slot] { work(slot); }));
+                ++launched;
+            }
         }
     }
 
@@ -121,13 +136,6 @@ std::vector<PostProcessingTargetInfo> LocalPostProcessingManager::getPostProcess
         result.push_back(entry.second.info);   //pre-built; no per-call reconstruction
     }
     return result;
-}
-
-std::shared_ptr<const LocalPostProcessingManager::TypedFunction> LocalPostProcessingManager::getTarget(const std::string& name) const
-{
-    std::lock_guard lock(registryMutex);
-    auto it = targets.find(name);
-    return it == targets.end() ? nullptr : it->second.function;
 }
 
 bool LocalPostProcessingManager::requestPostProcessing(const std::string& name,
@@ -159,10 +167,14 @@ PostProcessAdmission LocalPostProcessingManager::enqueueShot(PostProcessWorkItem
         std::lock_guard lock(registryMutex);
         if (stopped) error = "post-processing stopped";
         else if (!targets.contains(item.targetName)) error = "unregistered post-processing target: " + item.targetName;
-        else if (!worker.joinable()) error = "post-processing worker unavailable";
-        else if (current.stalled) error = "post-processing worker stalled";
+        else if (launched != current.workers) error = "post-processing worker unavailable";
+        else if (stalled == current.workers) error = "post-processing worker stalled";
         else if (pending.size() >= current.capacity) error = "post-processing queue full";
         else {
+            // Take a bounded, in-memory reference at admission. An isolated
+            // target never blocks on persistence, file or partner retrieval.
+            if (targets.at(item.targetName).isolated)
+                item.localShot = item.identity.localShot.lock();
             pending.push_back(std::move(item));
             changed.notify_all();
             return Admission::Accepted;
@@ -624,7 +636,7 @@ void LocalPostProcessingManager::enqueueProgress(
 void LocalPostProcessingManager::enqueueSequence(
     const std::shared_ptr<const STI::Engine::SequenceResult>& snapshot,
     const DeviceID& owner, const STI::Engine::SequenceInvocation& invocation,
-    std::shared_ptr<Device> partner)
+    std::shared_ptr<Device> partner, bool relay)
 {
     auto message = std::make_shared<SequencePostProcessingCompleteMessage>(DeviceTrace(deviceID));
     message->seqid = snapshot->seqid;
@@ -634,6 +646,46 @@ void LocalPostProcessingManager::enqueueSequence(
     message->requestId = invocation.requestId;
     message->key = invocation.request.key;
     message->errorMessage = invocation.error;
+
+    auto display = std::make_shared<SequenceAnalysisUpdateMessage>(DeviceTrace(deviceID));
+    display->seqid = snapshot->seqid;
+    display->owner = owner;
+    display->requestId = invocation.requestId;
+    display->targetName = message->targetName;
+    display->finished = snapshot->outcomes.size();
+    display->total = display->finished;
+    display->run = "completed";
+    for (const auto& [index, row] : snapshot->outcomes) {
+        if (row.execution != Engine::SequenceExecution::Completed ||
+            row.save == Engine::SequenceSave::Failed || row.save == Engine::SequenceSave::Partial)
+            display->run = "partial";
+    }
+    if (snapshot->canceled) display->run = "canceled";
+    if (invocation.request.collect) display->collection = "unavailable";
+    auto preview = std::make_shared<AnalysisPreviewMessage>(DeviceTrace(deviceID));
+    preview->route = invocation.preview;
+    preview->key = message->key;
+    if (!partner && !sameAnalysisDevice(preview->route.target, deviceID) && preview->route.diagnostic.empty())
+        preview->route.diagnostic = "Sequence executor does not match destination";
+    auto notify = [this, relay, preview](const SequenceAnalysisUpdateMessage& state, bool conflict = false) {
+        if (relay && dispatcher) {
+            try {
+                dispatcher->addMessage(std::make_shared<SequenceAnalysisUpdateMessage>(state));
+                auto event = std::make_shared<AnalysisPreviewMessage>(*preview);
+                if (conflict) event->route.diagnostic = "Unconfirmed remote sequence executor";
+                event->state = state;
+                dispatcher->addMessage(event);
+            }
+            catch (...) { /* Display delivery cannot change the recorded result. */ }
+        }
+    };
+    auto complete = [this, display, notify, message](bool conflict = false) {
+        publishSequence(message);
+        display->analysis = message->status == PostProcessingStatus::Success ? "success" : "failed";
+        display->results = message->results;
+        display->errorMessage = message->errorMessage;
+        notify(*display, conflict);
+    };
 
     // The scheduler holds the submission through dispatch. Each queued request
     // needs its own reference, even while an earlier callback is running.
@@ -670,8 +722,8 @@ void LocalPostProcessingManager::enqueueSequence(
                         cutoff = start + std::chrono::duration_cast<Clock::duration>(delay);
                 }
             }
-            Route finish = [this, snapshot, message, collection, cutoff, inputs,
-                                 partner, invocation, callback = partner ? nullptr : target->second.function,
+            Route finish = [this, snapshot, message, collection, cutoff, inputs, display, notify, complete,
+                                 partner, invocation, preview, callback = partner ? nullptr : target->second.function,
                                  options = invocation.request.options](bool execute) mutable {
                 if (!execute) {
                     if (message->errorMessage.empty())
@@ -679,20 +731,26 @@ void LocalPostProcessingManager::enqueueSequence(
                 }
                 else try {
                     auto view = snapshot->copy();
-                    if (collection) view->rows = collection->rows(*snapshot, cutoff);
+                    if (collection) {
+                        view->rows = collection->rows(*snapshot, cutoff);
+                    }
+                    display->analysis = "running";
+                    notify(*display);
                     if (partner) {
                         auto peer = sequencePeer(partner);
                         peer->receiveFinal(view, message->owner, invocation);
-                        monitor(message->targetDevice, [this, peer, message, inputs, collection](bool active) {
+                        monitor(message->targetDevice, [peer, message, inputs, collection, complete, preview](bool active) {
+                            bool conflict = false;
                             try {
                                 if (!active) throw std::runtime_error("Sequence routing stopped");
                                 auto result = peer->reply(message->seqid, message->requestId, message->owner);
                                 if (!result) return false;
+                                conflict = !sameAnalysisDevice(preview->route.target, result->executor);
                                 message->results = std::move(result->results);
                                 message->errorMessage = result->error;
                                 if (result->error.empty()) message->status = PostProcessingStatus::Success;
                             } catch (...) { message->errorMessage = "Sequence completion route lost"; }
-                            publishSequence(message);
+                            complete(conflict);
                             return true;
                         });
                         return;
@@ -704,23 +762,36 @@ void LocalPostProcessingManager::enqueueSequence(
                 catch (...) { message->errorMessage = partner ? "Sequence partner route lost" : "Sequence callback failed"; }
                 collection.reset();
                 inputs.reset();
-                publishSequence(message);
+                complete();
+            };
+            auto publishPending = [snapshot, collection, cutoff, display, notify] {
+                if (collection) display->collection = collection->availability(*snapshot, cutoff);
+                notify(*display);
             };
             if (collection && cutoff > Clock::now() && collection->pending(signal)) {
                 if (!coordinator.joinable())
                     coordinator = std::thread(managerWorker(this, [this] { coordinate(); }));
+                auto pendingDisplay = *display;
+                pendingDisplay.collection = "waiting";
                 waiting.emplace(FinalKey{snapshot->seqid, invocation.requestId, owner},
-                                Wait{collection, cutoff, message, queue, std::move(finish)});
+                                Wait{collection, cutoff, message, queue, std::move(publishPending), std::move(finish)});
+                lock.unlock();
                 signal->notify();
+                notify(pendingDisplay);
                 return;
             }
+            // Playback and saves are settled even if another callback owns the
+            // worker. Publish before enqueue so running cannot overtake pending.
+            lock.unlock();
+            publishPending();
+            lock.lock();
             if (queue.addEvent(finish)) return;
             message->errorMessage = "Sequence queue closed";
         }
         catch (const std::exception& e) { message->errorMessage = e.what(); }
     }
     lock.unlock();
-    publishSequence(message);
+    complete();
 }
 
 // No worker is occupied by a pending consumer. The timestamp on each slot
@@ -733,10 +804,11 @@ void LocalPostProcessingManager::coordinate()
         std::unique_lock wake(signal->mutex);
         auto revision = signal->revision;
         auto next = Clock::time_point::max();
+        std::vector<Wait> settled;
         for (auto it = waiting.begin(); it != waiting.end();) {
             auto& wait = it->second;
             if (Clock::now() >= wait.cutoff || !wait.collection->pending(signal)) {
-                wait.queue.addEvent(wait.finish);
+                settled.push_back(std::move(wait));
                 it = waiting.erase(it);
             } else {
                 next = std::min(next, wait.cutoff);
@@ -744,6 +816,16 @@ void LocalPostProcessingManager::coordinate()
             }
         }
         lock.unlock();
+        if (!settled.empty()) {
+            wake.unlock();
+            // These requests are no longer cancelable. Publish before handing
+            // each one to the worker, with neither coordinator lock held.
+            for (auto& wait : settled) {
+                wait.publishPending();
+                if (!wait.queue.addEvent(wait.finish)) wait.finish(false);
+            }
+            continue;
+        }
         auto changed = [&] { return revision != signal->revision; };
         if (next == Clock::time_point::max()) signal->changed.wait(wake, changed);
         else signal->changed.wait_until(wake, next, changed);
@@ -850,7 +932,8 @@ void LocalPostProcessingManager::stop()
         for (auto& [device, poller] : pollers)
             if (poller.worker.joinable()) poller.worker.join();
         progress.stop();
-        if (worker.joinable()) worker.join();
+        for (auto& slot : slots)
+            if (slot.worker.joinable()) slot.worker.join();
         if (watchdog.joinable()) watchdog.join();
         std::lock_guard lock(partnerMutex);
         reservations.clear();
@@ -899,12 +982,23 @@ void LocalPostProcessingManager::History::retire(const Invocation& key)
     else it->second.runningAfterTimeout = false;
 }
 
+void LocalPostProcessingManager::setPostProcessingWorkers(int n)
+{
+    if (n < 1 || n > 64)
+        throw std::invalid_argument("Expected 1..64 post-processing workers");
+    std::lock_guard guard(registryMutex);
+    if (stopped || !targets.empty() || !sequenceTargets.empty())
+        throw std::logic_error("Set workers before registering any post-processing target");
+    current.workers = n;
+}
+
 void LocalPostProcessingManager::configure(std::size_t capacity, unsigned fetchMs, unsigned fitMs)
 {
     if (!capacity || capacity > 4096 || !fetchMs || !fitMs)
         throw std::invalid_argument("Expected queue capacity 1..4096 and positive timeouts in milliseconds");
     std::lock_guard guard(registryMutex);
-    if (active || !pending.empty() || outstandingRoutes || stopped)
+    if (std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return bool(s.active); }) ||
+        !pending.empty() || outstandingRoutes || stopped)
         throw std::logic_error("Configure post-processing while idle");
     current.capacity = capacity;
     current.fetchTimeoutMs = fetchMs;
@@ -922,26 +1016,50 @@ STI::Device::PostProcessingState LocalPostProcessingManager::state() const
         snapshot.records = history->records.size();
     }
     snapshot.stopped = stopped;
-    if (active) {
-        snapshot.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
-        snapshot.cancellationRequested = canceled || stopped || current.stalled;
+    const auto now = Clock::now();
+    for (const auto& slot : slots) {
+        if (!slot.active) continue;
+        auto run = slot.state;
+        run.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - slot.started).count();
+        run.cancellationRequested |= stopped || run.stalled || !slot.isolatedTimeout.empty();
+        snapshot.activeRuns.push_back(run);
+        // Keep single-worker diagnostics and cooperative polling source compatible.
+        if (snapshot.phase == "idle" || slot.threadId == std::this_thread::get_id())
+            static_cast<PostProcessingRun&>(snapshot) = run;
     }
     return snapshot;
+}
+
+// Resolve cancellation and timeout under the same lock before child cleanup.
+// Keep the run active until the supervisor has reaped the child.
+void LocalPostProcessingManager::recordIsolatedTimeout(std::uint64_t run, const std::string& reason)
+{
+    std::lock_guard guard(registryMutex);
+    for (auto& slot : slots) {
+        if (!slot.active || slot.state.run != run) continue;
+        if (slot.state.phase == "isolated" && !slot.state.cancellationRequested && slot.isolatedTimeout.empty())
+            slot.isolatedTimeout = reason;
+        return;
+    }
 }
 
 bool LocalPostProcessingManager::cancel(std::uint64_t run)
 {
     std::lock_guard guard(registryMutex);
-    if (!active || current.run != run || current.stalled || stopped || canceled) return false;
-    canceled = true;
-    return true;
+    for (auto& slot : slots) {
+        if (!slot.active || slot.state.run != run) continue;
+        if (slot.state.stalled || stopped || slot.state.cancellationRequested || !slot.isolatedTimeout.empty()) return false;
+        slot.state.cancellationRequested = true;
+        return true;
+    }
+    return false;
 }
 
-void LocalPostProcessingManager::beginPhase(const char* phase, unsigned timeoutMs)
+void LocalPostProcessingManager::beginPhase(Slot& slot, const char* phase, unsigned timeoutMs)
 {
-    current.phase = phase;
-    started = Clock::now();
-    deadline = started + std::chrono::milliseconds(timeoutMs);
+    slot.state.phase = phase;
+    slot.started = Clock::now();
+    slot.deadline = slot.started + std::chrono::milliseconds(timeoutMs);
     changed.notify_all();
 }
 
@@ -949,36 +1067,47 @@ void LocalPostProcessingManager::watch()
 {
     std::unique_lock lock(registryMutex);
     for (;;) {
-        changed.wait(lock, [&] { return active ? !current.stalled : stopped; });
-        if (!active) return;
-        auto limit = deadline;
-        if (changed.wait_until(lock, limit, [&] { return !active || deadline != limit; })) continue;
+        Slot* next = nullptr;
+        for (auto& slot : slots) {
+            if (slot.active && !slot.state.stalled && slot.deadline != Clock::time_point::max() &&
+                (!next || slot.deadline < next->deadline))
+                next = &slot;
+        }
+        if (!next) {
+            if (stopped) return;
+            changed.wait(lock);
+            continue;
+        }
+        if (Clock::now() < next->deadline) {
+            auto deadline = next->deadline;
+            changed.wait_until(lock, deadline);
+            continue;
+        }
 
-        current.stalled = reportingStall = true;
+        next->state.stalled = next->reportingStall = true;
         std::deque<PostProcessWorkItem> abandoned;
-        abandoned.swap(pending);
-        auto stalledItem = active;
-        auto error = "post-processing " + current.phase + " timeout";
+        if (++stalled == current.workers) abandoned.swap(pending);
+        auto stalledItem = next->active;
+        auto error = "post-processing " + next->state.phase + " timeout";
         lock.unlock();
-        dispatchComplete(*stalledItem, PostProcessingStatus::Failed, {}, error);
+        dispatchComplete(*stalledItem, PostProcessingStatus::Failed, {}, error, true);
         for (const auto& item : abandoned)
             dispatchComplete(item, PostProcessingStatus::Failed, {}, "post-processing worker stalled before execution");
         lock.lock();
-        reportingStall = false;
+        next->reportingStall = false;
         changed.notify_all();
     }
 }
 
-bool LocalPostProcessingManager::finishPhase(std::unique_lock<std::mutex>& lock)
+bool LocalPostProcessingManager::finishPhase(Slot& slot, std::unique_lock<std::mutex>& lock)
 {
-    // Crossing a deadline before the watchdog gets scheduled is still a
-    // timeout. Let it publish exactly once before retiring the active ID.
-    if (Clock::now() >= deadline)
-        changed.wait(lock, [&] { return current.stalled && !reportingStall; });
-    return !current.stalled && !canceled;
+    // Even a late worker that beats the watchdog must wait for publication.
+    if (Clock::now() >= slot.deadline)
+        changed.wait(lock, [&] { return slot.state.stalled && !slot.reportingStall; });
+    return !slot.state.stalled && !slot.state.cancellationRequested;
 }
 
-void LocalPostProcessingManager::work()
+void LocalPostProcessingManager::work(Slot& slot)
 {
     for (;;) {
         std::unique_lock lock(registryMutex);
@@ -986,16 +1115,18 @@ void LocalPostProcessingManager::work()
         if (stopped) return;
         auto item = std::make_shared<PostProcessWorkItem>(std::move(pending.front()));
         pending.pop_front();
-        active = item;
-        ++current.run;
-        beginPhase("fetch", current.fetchTimeoutMs);
+        slot.active = item;
+        slot.threadId = std::this_thread::get_id();
+        slot.state = {};
+        slot.state.run = ++current.run;
+        beginPhase(slot, "fetch", current.fetchTimeoutMs);
         lock.unlock();
 
         MetaData results;
         std::string error;
         bool success = false;
         try {
-            results = execute(*item);
+            results = execute(slot, *item);
             success = true;
         }
         catch (const std::exception& e) {
@@ -1006,12 +1137,16 @@ void LocalPostProcessingManager::work()
         }
 
         lock.lock();
-        if (!finishPhase(lock)) {
+        if (!finishPhase(slot, lock)) {
             success = false;
             error = "post-processing canceled";
+        } else if (!slot.isolatedTimeout.empty()) {
+            success = false;
+            error = std::move(slot.isolatedTimeout);
+            slot.isolatedTimeout.clear();
         }
-        bool timedOut = current.stalled;
-        active.reset();
+        bool timedOut = slot.state.stalled;
+        slot.active.reset();
         if (timedOut) {
             std::shared_ptr<STI::Engine::LocalPostProcessDelivery> delivery;
             {
@@ -1022,8 +1157,7 @@ void LocalPostProcessingManager::work()
             }
             delivery->returned();
         }
-        current.phase = "idle";
-        current.stalled = canceled = false;
+        if (timedOut) --stalled;
         changed.notify_all();
         lock.unlock();
 
@@ -1033,11 +1167,33 @@ void LocalPostProcessingManager::work()
     }
 }
 
-MetaData LocalPostProcessingManager::execute(const PostProcessWorkItem& item)
+MetaData LocalPostProcessingManager::execute(Slot& slot, const PostProcessWorkItem& item)
 {
-    auto function = getTarget(item.targetName);
-    if (!function) throw std::runtime_error("post-processing target removed");
+    std::shared_ptr<const TypedFunction> function;
+    bool isolated;
+    {
+        std::unique_lock lock(registryMutex);
+        const auto& target = targets.at(item.targetName);
+        function = target.function;
+        isolated = target.isolated;
+        if (isolated) {
+            if (!finishPhase(slot, lock)) return {};
+            if (stopped) throw std::runtime_error("post-processing stopped before launch");
+            if (!item.localShot || !(item.localShot->sid == item.shotID))
+                throw std::runtime_error("Isolated analysis requires a local shot at dispatch");
+            // The process supervisor owns startup and execution deadlines.
+            // A recoverable timeout must never drain the legacy FIFO.
+            slot.state.phase = "isolated";
+            slot.started = Clock::now();
+            slot.deadline = Clock::time_point::max();
+            changed.notify_all();
+        }
+    }
+    if (isolated) return (*function)(item.localShot, item.options, item.typedOptions.get());
 
+    // Serialize access to shared persistence implementations and detach
+    // mutable shot metadata before allowing parallel callbacks.
+    std::unique_lock fetch(fetchMutex);
     std::shared_ptr<PersistenceManager> ownerPM;
     std::shared_ptr<Device> partner;
     if (item.partnerFetch && ownerKey(item.shotOwnerID) != ownerKey(deviceID)) {
@@ -1050,7 +1206,7 @@ MetaData LocalPostProcessingManager::execute(const PostProcessWorkItem& item)
 
     {
         std::unique_lock lock(registryMutex);
-        if (!finishPhase(lock)) return {};
+        if (!finishPhase(slot, lock)) return {};
         if (stopped) throw std::runtime_error("post-processing stopped before fetch");
     }
     std::shared_ptr<ShotResult> shotResult;
@@ -1063,11 +1219,13 @@ MetaData LocalPostProcessingManager::execute(const PostProcessWorkItem& item)
         throw std::runtime_error("shot result '" + item.shotID.print() + "' not found on owner device '" +
                                  item.shotOwnerID.getID() + "'");
 
+    if (current.workers > 1) shotResult = Engine::copySequenceShot(*shotResult, true);
+    fetch.unlock();
     {
         std::unique_lock lock(registryMutex);
-        if (!finishPhase(lock)) return {};
+        if (!finishPhase(slot, lock)) return {};
         if (stopped) throw std::runtime_error("post-processing stopped before fit");
-        beginPhase("fit", current.fitTimeoutMs);
+        beginPhase(slot, "fit", current.fitTimeoutMs);
     }
     return (*function)(shotResult, item.options, item.typedOptions.get());
 }
@@ -1075,7 +1233,7 @@ MetaData LocalPostProcessingManager::execute(const PostProcessWorkItem& item)
 void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& item,
                                                   PostProcessingStatus status,
                                                   const MetaData& results,
-                                                  const std::string& errorMessage)
+                                                  const std::string& errorMessage, bool running)
 {
     STI::Device::DeviceTrace trace(deviceID);
     auto mess = std::make_shared<PostProcessingCompleteMessage>(trace);
@@ -1095,10 +1253,7 @@ void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& ite
 
     auto replay = STI::Engine::LocalPostProcessDelivery::freeze(mess);
     std::shared_ptr<STI::Engine::LocalPostProcessDelivery> delivery;
-    bool running;
     {
-        std::lock_guard lock(registryMutex);
-        running = active.get() == &item && current.stalled;
         std::lock_guard historyLock(history->mutex);
         auto& record = history->records.at({item.shotID, item.identity.requestId, item.shotOwnerID});
         if (record.outcome) return;
@@ -1110,6 +1265,22 @@ void LocalPostProcessingManager::dispatchComplete(const PostProcessWorkItem& ite
     if (dispatcher) {
         try {
             dispatcher->addMessage(std::make_shared<PostProcessingCompleteMessage>(*mess));
+            auto preview = std::make_shared<AnalysisPreviewMessage>(trace);
+            preview->route = item.identity.preview;
+            if (!sameAnalysisDevice(preview->route.target, deviceID))
+                preview->route.diagnostic = "Shot route unavailable or executor conflicts with declaration";
+            else preview->route.target = deviceID;
+            preview->shot = item.shotID;
+            preview->ordinal = item.identity.ordinal;
+            preview->key = item.identity.key;
+            auto& state = preview->state;
+            state.owner = item.shotOwnerID;
+            state.requestId = item.identity.requestId;
+            state.targetName = item.targetName;
+            state.analysis = status == PostProcessingStatus::Success ? "success" : "failed";
+            state.results = mess->results;
+            state.errorMessage = mess->errorMessage;
+            dispatcher->addMessage(preview);
         }
         catch (...) {
             // Broadcast is optional. Keep the recorded terminal outcome.
@@ -1386,7 +1557,8 @@ void LocalPostProcessingManager::receiveFinal(std::shared_ptr<Engine::SequenceRe
                 throw std::runtime_error("Unexpected shot owner");
             return result;
         });
-    enqueueSequence(view, owner, invocation);
+    // The coordinating manager relays the authoritative outcome, including route failures.
+    enqueueSequence(view, owner, invocation, {}, false);
 }
 
 std::optional<SequenceReply> LocalPostProcessingManager::reply(const Engine::SequenceID& id,
@@ -1398,8 +1570,8 @@ std::optional<SequenceReply> LocalPostProcessingManager::reply(const Engine::Seq
     if (!it->second) return {};
     const auto& message = *it->second;
     if (message.status == PostProcessingStatus::Failed && message.errorMessage.empty())
-        return SequenceReply{{}, "Partner analysis failed"};
-    return SequenceReply{message.results, message.errorMessage};
+        return SequenceReply{{}, "Partner analysis failed", deviceID};
+    return SequenceReply{message.results, message.errorMessage, deviceID};
 }
 
 static void verifyPartnerShot(const ShotResult& shot)

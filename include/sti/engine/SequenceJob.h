@@ -53,6 +53,7 @@ public:
     std::shared_ptr<Sequence> sequence;
     std::shared_ptr<SequenceResult> sequenceResult;
 
+    AnalysisCursor admission;
     std::vector<SequenceInvocation> analysis;
     std::vector<SequenceProgress> takeProgress();
 

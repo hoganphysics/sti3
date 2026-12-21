@@ -93,6 +93,12 @@ public:
 		case DeviceMessageType::EngineJobUpdate:
 			success = getListenerGroup(sourceDeviceID, engineJobUpdateListeners, listenerGroup);
 			break;
+		case DeviceMessageType::AnalysisPreview:
+			success = getListenerGroup(sourceDeviceID, analysisPreviewListeners, listenerGroup);
+			break;
+		case DeviceMessageType::SequenceAnalysisUpdate:
+			success = getListenerGroup(sourceDeviceID, sequenceAnalysisUpdateListeners, listenerGroup);
+			break;
 		case DeviceMessageType::SequencePostProcessingComplete:
 			success = getListenerGroup(sourceDeviceID, sequencePostProcessingCompleteListeners, listenerGroup);
 			break;
@@ -240,6 +246,8 @@ private:
 	ListenerGroupMap<CollectionUpdateMessage> collectionUpdateListeners;
 	ListenerGroupMap<EngineStateMessage> engineStateListeners;
 	ListenerGroupMap<EngineJobUpdateDeviceMessage> engineJobUpdateListeners;
+	ListenerGroupMap<AnalysisPreviewMessage> analysisPreviewListeners;
+	ListenerGroupMap<SequenceAnalysisUpdateMessage> sequenceAnalysisUpdateListeners;
 	ListenerGroupMap<SequencePostProcessingCompleteMessage> sequencePostProcessingCompleteListeners;
 	ListenerGroupMap<PostProcessingCompleteMessage> postProcessingCompleteListeners;
 	//...

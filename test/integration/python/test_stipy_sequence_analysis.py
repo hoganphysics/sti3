@@ -116,6 +116,20 @@ def test_sequence_analysis_result_conversion_is_atomic(stipy_modules, tmp_path, 
     assert type(last.results["values"][5][0]) is int
 
 
+def test_delayed_atom_scan_display(stipy_modules, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = Path(__file__).resolve().parents[3] / "examples/python/postProcess"
+    monkeypatch.syspath_prepend(str(folder))
+    runpy.run_path(str(folder / "atomScan.py"), run_name="__main__")
+
+
+def test_partner_preview_two_roi_keys(stipy_modules, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = Path(__file__).resolve().parents[3] / "examples/python/postProcess"
+    monkeypatch.syspath_prepend(str(folder))
+    runpy.run_path(str(folder / "partners.py"), run_name="__main__")
+
+
 def test_collection_example(stipy_modules, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     folder = Path(__file__).resolve().parents[3] / "examples/python/postProcess"
@@ -329,6 +343,11 @@ def test_progress_while_shot_analysis_is_blocked(stipy_modules, tmp_path, monkey
         sti.DeviceMessageType.SequencePostProcessingComplete, device.getID(), "results", completed.put
     )
 
+    previews = Queue()
+    device.getMessageReceiver().addListener(
+        sti.DeviceMessageType.AnalysisPreview, device.getID(), "preview", previews.put
+    )
+
     def analyze(shot, options):
         membership.put(shot.sequenceEntry)
         assert release.wait(15)
@@ -376,6 +395,15 @@ def test_progress_while_shot_analysis_is_blocked(stipy_modules, tmp_path, monkey
         assert "simulated progress failure" in capfd.readouterr().err
         assert membership.empty()
         messages = [completed.get(timeout=5) for _ in range(2)]
+        observed = []
+        while not observed or observed[-1].state.collection != "waiting":
+            observed.append(previews.get(timeout=5))
+        assert all(m.targetDevice == device.getID() and m.state.seqid == run.seqid
+                   and not m.diagnostic for m in observed)
+        assert len({m.order for m in observed}) == 1
+        pending = observed[-1].state
+        assert pending.finished == pending.total == 3
+        assert pending.run == "completed" and pending.analysis == "pending"
         assert {m.results["label"] for m in messages} == {"live", "quiet"}
     finally:
         release.set()
@@ -489,3 +517,158 @@ def test_progress_late_registration_open_and_cancel(stipy_modules, tmp_path, mon
         assert event.entryStatus == sti.SequenceExecution.Canceled
         assert event.saveStatus == sti.SequenceSave.NotAttempted and event.shotID is None
     assert progress.empty()
+
+
+@pytest.mark.parametrize("mode", ["off", "initial", "delayed", "deadline"])
+def test_completed_run_while_final_worker_busy(stipy_modules, tmp_path, monkeypatch, mode):
+    from threading import Event
+
+    monkeypatch.chdir(tmp_path)
+    sti, _ = stipy_modules
+    example = Path(__file__).resolve().parents[3] / "examples/python/postProcess/sequence.py"
+    simulation = runpy.run_path(str(example))
+    wait_for = simulation["wait_for"]
+    device = simulation["Simulation"]("Analysis", "localhost", 0, "root")
+    device.addOutputChannel(0, sti.MixedValueType.Double, "simulated")
+    scheduler = device.getEngineScheduler()
+    updates = Queue()
+    device.getMessageReceiver().addListener(
+        sti.DeviceMessageType.SequenceAnalysisUpdate, device.getID(), "display", updates.put
+    )
+    entered, release = Event(), Event()
+    calls = []
+    shot_settled = Event()
+    release_shot = Event()
+    source_target = sti.postTarget(sti.RawEventTargetDevice(device.getID()), "mean")
+
+    def mean(shot, options):
+        assert release_shot.wait(15)
+        return {"mean": 7}
+
+    device.addPostProcessingTarget("mean", mean)
+
+    # The single shot worker dispatches the mean before starting this target.
+    def barrier(shot, options):
+        shot_settled.set()
+        return {}
+
+    device.addPostProcessingTarget("barrier", barrier)
+    after_mean = sti.postTarget(sti.RawEventTargetDevice(device.getID()), "barrier")
+
+    def summary(sequence, options, rows):
+        calls.append(sequence.seqid)
+        if options["hold"]:
+            entered.set()
+            assert release.wait(20)
+        elif mode != "off":
+            match, = rows[0].matches
+            if mode == "deadline":
+                assert match.status == "timeout" and match.result is None
+            else:
+                assert match.status == "ok" and match.result == {"mean": 7}
+        return {"points": len(sequence.sequence.sequenceTable)}
+
+    device.addPostProcessingSequenceTarget("summary", summary)
+
+    def scan(hold):
+        collect = not hold and mode != "off"
+
+        def timing():
+            sti.setvar("x", 0.0)
+            sti.event(sti.RawEventTarget(device.getID(), 0), 10_000_000, 1.0)
+            if collect:
+                sti.postProcess(source_target, {})
+                sti.postProcess(after_mean, {})
+
+        plan = sti.makesequence(timing, [{"x": 1.0}])
+        if collect and mode == "initial":
+            plan.type = sti.SequenceType.Open
+            release_shot.set()
+        plan.postProcessSequence(
+            sti.postTarget("Analysis", "summary"), {"hold": hold},
+            collect=source_target if collect else None,
+            wait=0.3 if collect and mode == "deadline" else None,
+        )
+        source = plan.shotConfig.jobSourceID
+        sid = scheduler.addSequence(plan, source).seqid
+        (index, entry), = plan.sequenceTable.items()
+        shot = sti.makeshot(timing, entry.overwritten, sti.ShotType.SequenceEntry)
+        local = sti.LocalShot(shot.shotconfig(), shot.rootgroup())
+        parsed = scheduler.parse(local, sti.SequenceEntryID(sid, index))
+        wait_for(scheduler, parsed.pid)
+        wait_for(scheduler, scheduler.play(parsed.pid, source).sid)
+        if collect and mode == "initial":
+            assert shot_settled.wait(5)
+            scheduler.closeSequence(sid)
+        wait_for(scheduler, sid)
+        return sid
+
+    try:
+        first = scan(True)
+        assert entered.wait(5)
+        second = scan(False)
+        while True:
+            update = updates.get(timeout=5)
+            if update.seqid == second and update.run != "acquiring":
+                break
+        assert (update.finished, update.total, update.run) == (1, 1, "completed")
+        if mode in ("delayed", "deadline"):
+            assert (update.collection, update.analysis) == ("waiting", "pending")
+            if mode == "delayed":
+                release_shot.set()
+            update = updates.get(timeout=5)
+        expected = {"off": "off", "deadline": "partial"}.get(mode, "ready")
+        assert update.seqid == second and update.run == "completed"
+        assert (update.collection, update.analysis) == (expected, "pending")
+        if mode == "deadline":
+            # Deliver the late result before the final worker can start.
+            release_shot.set()
+            assert shot_settled.wait(5)
+        assert calls == [first]
+    finally:
+        release_shot.set()
+        release.set()
+
+    for sid, phase in [(first, "success"), (second, "running"), (second, "success")]:
+        update = updates.get(timeout=5)
+        assert update.seqid == sid and update.analysis == phase
+        if sid == second:
+            assert update.collection == expected
+        if phase == "success":
+            assert update.results == {"points": 1}
+    assert calls == [first, second]
+
+
+def test_preview_owner_order_and_conflicting_server(stipy_modules, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sti, _ = stipy_modules
+    owner = sti.LocalDevice("Owner", "localhost", 1, "root")
+    events = Queue()
+    owner.getMessageReceiver().addListener(
+        sti.DeviceMessageType.AnalysisPreview, owner.getID(), "preview", events.put)
+    owner.addPostProcessingSequenceTarget("summary", lambda *args: {"mean": 7})
+    scheduler = owner.getEngineScheduler()
+    incarnation, floor = owner.getAnalysisCursor()
+
+    def submit(device):
+        plan = sti.makesequence(lambda: None, [])
+        plan.postProcessSequence(sti.postTarget(device, "summary"), key="view")
+        run = scheduler.addSequence(plan, plan.shotConfig.jobSourceID)
+        received = []
+        while not received or received[-1].state.analysis not in ("failed", "success"):
+            event = events.get(timeout=5)
+            assert event.state.seqid == run.seqid and event.key == "view"
+            assert event.state.owner == owner.getID()
+            assert event.incarnation == incarnation
+            received.append(event)
+        assert len({m.order for m in received}) == 1
+        return received
+
+    first, second = submit("Owner"), submit("Owner")
+    assert first[-1].state.requestId == second[-1].state.requestId
+    assert floor < first[-1].order < second[-1].order
+    assert all(m.targetDevice.getTargetServerID() == "root" and not m.diagnostic
+               for m in first + second)
+    wrong = sti.RawEventTargetDevice(sti.DeviceID("Owner", "localhost", 1, "other"))
+    assert all(m.diagnostic for m in submit(wrong))
+    assert all(m.diagnostic for m in submit("Missing"))

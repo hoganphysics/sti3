@@ -100,6 +100,8 @@ public:
 
     virtual ~PostProcessingManager() = default;
 
+    virtual Engine::AnalysisCursor analysisCursor() const { return {}; }
+
     //Discovery (interactive sessions, frontend).
     virtual std::vector<PostProcessingTargetInfo> getPostProcessingTargets() const = 0;
     virtual std::vector<PostProcessingTargetInfo> getPostProcessingSequenceTargets() const { return {}; }

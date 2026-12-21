@@ -173,6 +173,7 @@ public:
     Logger& log(const std::string& name);
 
 	void addTask(const std::shared_ptr<STI::Utils::Task>& task);
+    void setPostProcessingWorkers(int n);
     STI::Device::PostProcessingTargetBuilder addPostProcessingSequenceTarget(const std::string& name,
         STI::Device::SequenceProcessingFunction function, const std::string& description = "",
         STI::Device::SequenceProgressFunction onEntry = {});

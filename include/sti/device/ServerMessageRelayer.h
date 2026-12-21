@@ -21,6 +21,8 @@ typedef DeviceMessageRelayer<ChannelUpdateMessage,
                              RefreshDeviceMessage, 
                              CollectionUpdateMessage,
                              EngineStateMessage,
+                             AnalysisPreviewMessage,
+                             SequenceAnalysisUpdateMessage,
                              EngineJobUpdateDeviceMessage> ServerMessageRelayer;
 
 

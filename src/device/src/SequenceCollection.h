@@ -38,6 +38,7 @@ public:
     bool hasCapacity() const;
     std::optional<SequenceMatch> receipt(const ShotID& shot, const std::string& id, bool copyResult) const;
     size_t pending(const std::shared_ptr<CollectionSignal>& signal);
+    std::string availability(const SequenceResult& snapshot, Clock::time_point cutoff) const;
     std::vector<SequenceRow> rows(const SequenceResult& snapshot, Clock::time_point cutoff) const;
 
 private:
@@ -48,6 +49,7 @@ private:
         Clock::time_point admitted;
         Clock::time_point settled = Clock::time_point::max();
     };
+    std::vector<const Slot*> slotsAtLocked(const ShotID& shot, Clock::time_point cutoff) const;
     void expectLocked(const ShotID& shot, const PostProcessRequest& request, size_t order,
                       Clock::time_point admitted);
     mutable std::mutex mutex;

@@ -136,6 +136,7 @@ public:
     void waitForSettlement(const EngineJobID& id) const;
     void addJob(const std::shared_ptr<EventEngineJob>& newJob);
 
+    bool needsLocalSnapshot(const std::vector<PostProcessRequest>& requests) const;
     std::vector<STI::Engine::PostProcessAdmission> distributePostProcessing(const std::vector<PostProcessRequest>& requests,
                                   const std::shared_ptr<EventEngineDependencyTree>& tree,
                                   const ShotID& shotID, const STI::Device::DeviceID& jobOwnerID) override;
@@ -210,6 +211,7 @@ private:
         EngineParsingMessageCount parsing;
         EnginePlayingMessageCount playing;
         std::vector<SequenceAnalysis> declarations;
+        AnalysisCursor admission;
     };
     static ShotMetadata readMetadata(const std::shared_ptr<Shot>& shot);
     void enqueueJob(const EngineJobID& id, const std::shared_ptr<EventEngineJob>& job, ShotMetadata metadata);
@@ -230,6 +232,7 @@ private:
         std::shared_ptr<SequenceInputs> inputs;
         std::vector<SequenceProgress> progress;
         std::vector<SequenceInvocation> recipients;
+        AnalysisCursor admission;
     };
     std::list<PendingUpdate> pendingUpdates;
     bool getSequenceIDForJob(const EngineJobID& jobID, SequenceID& seqid) const;
@@ -243,7 +246,7 @@ private:
     std::weak_ptr<STI::Device::PostProcessingManager> analysisOrigin;
     std::weak_ptr<STI::Device::DeviceCollection> analysisDevices;
     void resolveAnalysis(std::vector<SequenceAnalysis>& requests) const;
-    void dispatchAnalysis(const PendingUpdate& update) const;
+    void dispatchAnalysis(const PendingUpdate& update);
     void completeSequenceJob(const std::shared_ptr<SequenceJob>& job);
     void updateSequenceJobStatus(const EngineJobID& jobID, EngineJobStatus status, bool skipped = false);
 

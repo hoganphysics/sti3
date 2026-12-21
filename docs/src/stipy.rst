@@ -1047,6 +1047,128 @@ automatic retries.
 Run ``python examples/python/postProcess/sequence.py`` to simulate three points
 locally. The example prints a single dictionary with ``points`` equal to three.
 
+Watching a scan in JupyterLab
++++++++++++++++++++++++++++++
+
+Start with the simulations in ``examples/python/postProcess``. Run the
+following commands from the repository root with the matching STIPy build.
+
+.. code-block:: console
+
+    $ python examples/python/postProcess/sequence.py
+    $ python examples/python/postProcess/collection.py
+    $ python examples/python/postProcess/atomScan.py
+    $ python examples/python/postProcess/partners.py
+
+* ``sequence.py`` reports three entries, loads each shot lazily inside
+  one final callback and schedules zero per-shot callbacks.
+* ``collection.py`` computes image means for two regions per entry.
+  ``partners.py`` runs the same analysis on a second simulated device.
+* ``atomScan.py`` fits a known profile to simulated pixels in two regions.
+  The lower region's last fit waits until the display has observed 3/3.
+  One final callback joins the six results to scan coordinates using
+  ``sequence.sequence.sequenceTable[row.index]``, including the repeat.
+  The three rows contain x, upper count and lower count in that order.
+
+For the GUI, use an existing simulation with the output channel and
+targets registered as in ``atomScan.py``. Register ``fit_atoms`` and ``curve``
+directly for interactive use. The demonstration's gate belongs only to
+the command-line driver. Set the device identity in ``atomTiming.py`` to
+match the simulated Analysis device. Select that file as the main timing
+file in JupyterLab, open **Sequence Builder**, set a linear scan of
+``x`` from −1 to 1 with three points, then **Parse** and **Play**.
+The timing file declares the two shot requests and the collecting target
+on every entry. For direct submission the equivalent attachment is
+
+.. code-block:: py
+
+    plan = sti.makesequence("atomTiming.py", [{"x": x} for x in (-1, 0, 1)])
+    target_device = sti.RawEventTargetDevice(device.getID())
+    atoms = sti.postTarget(target_device, "atoms")
+    plan.postProcessSequence(sti.postTarget(target_device, "curve"), collect=atoms)
+    seqid = server.addSequence(plan)
+    server.run_shots(plan, seqid)
+
+Both targets use the same explicit device. For sequence analysis,
+``sti.postTarget("Analysis", "curve")`` also works when exactly one device
+among the owner and its collection has that name. Missing or ambiguous
+names stay unresolved. Use the full device ID for duplicate names and
+always address the shot target explicitly. A name-only shot request is
+skipped even if the collecting sequence target resolves.
+
+The identical timing and plan declarations merge. Attach before submission
+to include early failures in progress. A timing-only request starts at its
+first accepted parse. Run the timing file alone to request just the two
+shot analyses.
+
+Run ``examples/python/postProcess/partners.py`` to see the image mean on
+a separate analysis device. Both devices have the same target names.
+Subscribe before submitting work. For a relayed stream use the server ID
+in place of the local analysis device ID.
+
+.. code-block:: py
+
+    from queue import Queue
+
+    previews = Queue()
+    analysis.getMessageReceiver().addListener(
+        sti.DeviceMessageType.AnalysisPreview, analysis.getID(), "preview", previews.put)
+    incarnation, floor = owner.getAnalysisCursor()
+    # Submit the plan here, then process each notification.
+    event = previews.get(timeout=5)
+    if not event.diagnostic and event.incarnation == incarnation and event.order > floor:
+        kind = "shot" if event.shot is not None else "sequence"
+        print(event.targetDevice.getID(), event.targetDevice.getTargetServerID(),
+              kind, event.state.targetName, event.key, event.state.analysis)
+
+STIPy exposes ``targetDevice``, ``diagnostic``, ``incarnation`` and ``order``
+directly on the preview. Route by raw device name, address, module, target
+server and canonical ID together with kind and target name. Keep the
+full ``event.state.owner`` separately. A missing cursor, conflicting
+server or other diagnostic means the event cannot select a device view.
+Use the full shot or sequence ID with ``event.state.requestId`` for
+duplicate suppression. Keep both ROI keys even for out-of-order delivery.
+
+The IPython bridge sends version 1 ``AnalysisPreview`` records with order
+as decimal text and dictionaries as formatted text. On connect and comm
+replacement it samples owner cursors and accepts only newer admissions
+from those incarnations. Start a fresh scan after subscribing. Reconnect
+after an owner restarts or a new owner joins. Keep order floors separately
+from cached results or refresh the subscription before accepting a stream
+whose order history was evicted. There is no in-flight recovery.
+
+Open the executing device's **Analysis** tab. Use **Options** to inspect
+the target, then **Open preview** in column four for both **atoms** and
+**curve**. Repeat the action to focus the same main-area tab. The shot
+preview groups both ROI keys for the latest shot. The sequence preview
+keeps separate requests for the latest sequence from each owner. Each
+group shows the owner and server, job source and timestamp. Close and
+reopen a tab during playback to see the latest retained results.
+
+The extension receives live results even with the sidebar closed.
+Reconnecting clears previews. Run a fresh scan after connecting.
+The shared cache holds up to 128 groups, 1,024 rows and 8 MiB of
+accounted data. Under pressure it evicts whole groups, preferring
+closed previews. A row exceeding 256 KiB shows an omission notice.
+For the three-point scan, check the final points in order, with upper
+and lower counts of 100/60, 200/120 and 100/60.
+
+* **Acquisition** counts terminal entries, including failures. An open
+  scan shows ``?`` until its size is known. **Run** summarizes playback
+  and saves as completed, partial or canceled. The run outcome appears
+  even while analysis is pending behind another scan on the same device.
+* **Shot results** shows off for end-only analysis. Requested means the
+  collection has been declared. Waiting means the consumer still needs
+  results. Ready or partial appears when collection settles or its deadline
+  expires, even if the final callback is still queued. A failed admission
+  or canceled wait may leave it unavailable.
+* **Analysis** shows pending, running and finally success with a dictionary
+  or failed with the diagnostic. A successful callback may describe partial
+  data. Check row outcomes and each match status before using the values.
+  ``wait=None`` waits for settlement, zero freezes immediately and a positive
+  wait is seconds from finalization. Cancel a pending consumer separately
+  from playback. A late result cannot replace that consumer's final display.
+
 Analysis on a partner device
 ++++++++++++++++++++++++++++
 
@@ -1197,8 +1319,9 @@ and playback continues. Omitting ``collect`` passes ``rows=None`` without waitin
 
 .. code-block:: py
 
-    atoms = postTarget(RawEventTargetDevice(device.getID()), "atoms")
-    curve = postTarget("Analysis", "curve")
+    target_device = RawEventTargetDevice(device.getID())
+    atoms = postTarget(target_device, "atoms")
+    curve = postTarget(target_device, "curve")
 
     # Inside the timing function
     postProcess(atoms, {"roi": "upper"}, key="upper")

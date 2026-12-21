@@ -666,6 +666,50 @@ SequenceInvocation fromWire(const TAnalysisRequest& w)
     return invocation;
 }
 
+TSequenceDeclarations toWire(const std::vector<SequenceAnalysis>& declarations)
+{
+    auto encode = [](const PostProcessTarget& target, TPostProcessTarget& wire) {
+        wire.device.targetDeviceID.moduleNum = 0;
+        wire.isAbstract = target.isAbstract();
+        wire.name = sequenceText(target.name());
+        convert<RawEventTargetDevice, TRawEventTargetDevice>(target.device(), wire.device);
+    };
+    TSequenceDeclarations result;
+    result.length(declarations.size());
+    for (unsigned i = 0; i < result.length(); ++i) {
+        const auto& request = declarations[i];
+        auto& wire = result[i];
+        encode(request.target, wire.target);
+        wire.options = toWire(AnalysisValue{request.options});
+        wire.hasKey = request.key.has_value();
+        if (request.key) wire.key = analysisBytes(*request.key);
+        wire.collect = request.collect.has_value();
+        encode(request.collect.value_or(request.target), wire.source);
+        wire.hasWait = request.wait.has_value();
+        wire.waitSeconds = request.wait.value_or(0);
+    }
+    return result;
+}
+
+std::vector<SequenceAnalysis> fromWire(const TSequenceDeclarations& declarations)
+{
+    auto decode = [](const TPostProcessTarget& wire) {
+        return PostProcessTarget(convert<TRawEventTargetDevice, RawEventTargetDevice>(wire.device),
+                                 wire.name.in());
+    };
+    std::vector<SequenceAnalysis> result(declarations.length());
+    for (unsigned i = 0; i < declarations.length(); ++i) {
+        const auto& wire = declarations[i];
+        auto& request = result[i];
+        request.target = decode(wire.target);
+        request.options = std::get<AnalysisValue::Map>(fromWire(wire.options).value);
+        if (wire.hasKey) request.key = analysisText(wire.key);
+        if (wire.collect) request.collect = decode(wire.source);
+        if (wire.hasWait) request.wait = wire.waitSeconds;
+    }
+    return result;
+}
+
 TProgressV3 toWire(const SequenceProgress& event)
 {
     validateSequenceID(event.seqid);

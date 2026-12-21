@@ -4,6 +4,7 @@
 #include <sti/engine/RawEventGroup.h>
 
 #include "MixedValuePy.h"
+#include "SequenceAnalysisPy.h"
 
 #include <memory>
 #include <map>
@@ -27,19 +28,6 @@ using STI::Device::MonitorStatusUpdateMessage;
 using STI::Device::TaskUpdateMessage;
 using STI::Python::MixedValuePy;
 
-// MixedValuePy normally exposes vector elements as wrappers. Final callbacks
-// return plain Python containers, so unpack their elements recursively.
-static py::object sequenceResultObject(const STI::Utils::MixedValue& value)
-{
-    if (value.getType() != STI::Utils::MixedValueType::Vector)
-        return MixedValuePy::convertValue(value);
-
-    py::list result;
-    for (const auto& element : value.getVector())
-        result.append(sequenceResultObject(element));
-    return result;
-}
-
 void init_DeviceMessage(py::module& m) 
 {
 
@@ -57,6 +45,8 @@ void init_DeviceMessage(py::module& m)
         .value("EngineScheduler", DeviceMessageType::EngineScheduler)
         .value("EngineParser", DeviceMessageType::EngineParser)
         .value("EngineStatus", DeviceMessageType::EngineStatus)
+        .value("AnalysisPreview", DeviceMessageType::AnalysisPreview)
+        .value("SequenceAnalysisUpdate", DeviceMessageType::SequenceAnalysisUpdate)
         .value("SequencePostProcessingComplete", DeviceMessageType::SequencePostProcessingComplete)
         .value("Unknown", DeviceMessageType::Unknown)
         ;
@@ -81,6 +71,33 @@ void init_DeviceMessage(py::module& m)
             })
         ;
 
+    using Update = STI::Device::SequenceAnalysisUpdateMessage;
+    py::class_<Update, DeviceMessage, std::shared_ptr<Update>>(m, "SequenceAnalysisUpdateMessage")
+        .def_readonly("seqid", &Update::seqid)
+        .def_readonly("owner", &Update::owner)
+        .def_readonly("requestId", &Update::requestId)
+        .def_readonly("targetName", &Update::targetName)
+        .def_readonly("finished", &Update::finished)
+        .def_readonly("total", &Update::total)
+        .def_readonly("run", &Update::run)
+        .def_readonly("collection", &Update::collection)
+        .def_readonly("analysis", &Update::analysis)
+        .def_readonly("errorMessage", &Update::errorMessage)
+        .def_property_readonly("results", [](const Update& message) {
+            return STI::Python::collectedData(message.results);
+        });
+
+    using Preview = STI::Device::AnalysisPreviewMessage;
+    py::class_<Preview, DeviceMessage, std::shared_ptr<Preview>>(m, "AnalysisPreviewMessage")
+        .def_readonly("state", &Preview::state)
+        .def_readonly("key", &Preview::key)
+        .def_readonly("shot", &Preview::shot)
+        .def_readonly("ordinal", &Preview::ordinal)
+        .def_property_readonly("targetDevice", [](const Preview& p) { return p.route.target; })
+        .def_property_readonly("diagnostic", [](const Preview& p) { return p.route.diagnostic; })
+        .def_property_readonly("incarnation", [](const Preview& p) { return p.route.cursor.incarnation; })
+        .def_property_readonly("order", [](const Preview& p) { return p.route.cursor.order; });
+
     using Final = STI::Device::SequencePostProcessingCompleteMessage;
     using Status = STI::Device::PostProcessingStatus;
     py::enum_<Status>(m, "PostProcessingStatus")
@@ -96,10 +113,7 @@ void init_DeviceMessage(py::module& m)
         .def_readonly("status", &Final::status)
         .def_readonly("errorMessage", &Final::errorMessage)
         .def_property_readonly("results", [](const Final& message) {
-            py::dict result;
-            for (const auto& key : message.results.keys())
-                result[py::str(key)] = sequenceResultObject(message.results.getMetaData(key));
-            return result;
+            return STI::Python::collectedData(message.results);
         });
 
     py::class_<RefreshDeviceMessage, DeviceMessage, std::shared_ptr<RefreshDeviceMessage>>(m, "RefreshDeviceMessage")

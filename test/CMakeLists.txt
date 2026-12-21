@@ -146,10 +146,26 @@ elseif(TARGET sti3::stidevice)
   list(APPEND _sti3_test_device_runtime_dirs "$<TARGET_FILE_DIR:sti3::stidevice>")
 endif()
 
+# Run callback deadlock regressions in separate, time-bounded processes.
 catch_discover_tests(sti3_test_device
+  TEST_SPEC "[playcallback]"
+  PROPERTIES TIMEOUT 12
   DISCOVERY_MODE PRE_TEST
   DL_PATHS ${_sti3_test_device_runtime_dirs}
 )
+
+catch_discover_tests(sti3_test_device
+  TEST_SPEC "~[playcallback]"
+  DISCOVERY_MODE PRE_TEST
+  DL_PATHS ${_sti3_test_device_runtime_dirs}
+)
+
+if(UNIX)
+  # A developer's cached tzdata must not hide a dependency on ~/Downloads.
+  add_test(NAME "Scheduler uses system time zones without a home directory"
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=TZ HOME=/dev/null
+            "$<TARGET_FILE:sti3_test_device>" "*AppointmentTask*")
+endif()
 
 
 

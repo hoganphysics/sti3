@@ -22,6 +22,10 @@ public:
     TPostProcessingManager_i(const std::shared_ptr<STI::Device::Device>& device);
     ~TPostProcessingManager_i();
 
+    TAnalysisCursor* analysisCursor() override;
+    TPostProcessAdmission admitShotV5(const char* name, const TShotID& sid, const TDeviceID& owner, const TMixedValue& options, const TPostProcessIdentity& identity, const TAnalysisRoute& preview) override;
+    TAdmissionV3* admitCollectedV5(const char* name, const TShotID& sid, const TDeviceID& owner, const TMixedValue& options, const TPostProcessIdentity& identity, const TAnalysisValue& typedOptions, ::CORBA::Boolean route, ::CORBA::Boolean freshRoute, const TAnalysisRoute& preview) override;
+    ::CORBA::Boolean replyV5(const TSequenceID& seqid, const char* requestId, const TDeviceID& owner, TMixedValue_out results, ::CORBA::String_out error, TDeviceID_out executor) override;
     ::CORBA::UShort sequenceVersion() override;
     TAdmissionV3* admitV3(const char* name, const ::STI::TNetwork::TShotID& sid, const ::STI::TNetwork::TDeviceID& owner, const ::STI::TNetwork::TMixedValue& options, const ::STI::TNetwork::TPostProcessIdentity& identity, const ::STI::TNetwork::TAnalysisValue& typedOptions, CORBA::Boolean route, CORBA::Boolean freshRoute) override;
     ::CORBA::Boolean settledV3(const ::STI::TNetwork::TShotID& sid, const char* requestId, const ::STI::TNetwork::TDeviceID& owner, ::CORBA::Boolean release) override;

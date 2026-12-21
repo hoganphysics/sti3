@@ -2,6 +2,7 @@
 #define STI_ENGINE_SEQUENCEANALYSIS_H
 
 #include <sti/engine/PostProcessTarget.h>
+#include <sti/engine/PostProcessIdentity.h>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -40,6 +41,7 @@ struct SequenceInvocation
     std::string requestId;
     std::string source;
     std::string error;
+    AnalysisRoute preview;
 };
 }
 

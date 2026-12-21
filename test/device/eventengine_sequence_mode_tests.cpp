@@ -281,6 +281,159 @@ public:
     bool partial = false;
 };
 
+enum class PlayAction { Read, CancelPlay, CancelSequence };
+
+void checkPlayCallback(PlayAction action)
+{
+    using namespace std::chrono_literals;
+    struct Event : NoopEvent {
+        using NoopEvent::NoopEvent;
+        LocalEventEngineScheduler* scheduler = nullptr;
+        SequenceID sequence;
+        PlayAction action = PlayAction::Read;
+        std::atomic<int> plays{0}, stops{0}, collections{0};
+        std::atomic<bool> returned{false}, outOfOrder{false};
+
+        void playEvent() override
+        {
+            ++plays;
+            auto jobs = scheduler->getJobIDs(EventEngineJobList::Running);
+            if (!jobs.contains(sequence)) return;
+            for (const auto& job : jobs) {
+                if (job.type != EventEngineJobType::Play) continue;
+                if (action == PlayAction::CancelPlay) scheduler->cancelJob(job);
+                if (action == PlayAction::CancelSequence) scheduler->cancelSequence(sequence);
+                returned = true;
+                return;
+            }
+        }
+        void stopEvent() override
+        {
+            if (!returned) outOfOrder = true;
+            ++stops;
+        }
+        void collectMeasurementData() override
+        {
+            if (!returned || (action != PlayAction::Read && !stops)) outOfOrder = true;
+            ++collections;
+        }
+    };
+    struct CallbackDevice : SequenceModeDevice {
+        using SequenceModeDevice::SequenceModeDevice;
+        std::shared_ptr<Event> event;
+        void parseEvents(const RawEventMap&, SynchronousEventVector& events) override
+        {
+            events.push_back(event);
+        }
+    } device("PlayCallback", 81, "Normal");
+    struct Repository : ControlledRepository {
+        std::atomic<int> saves{0};
+        bool saveShot(const ShotID& id, const std::shared_ptr<FullShotResult>& result) override
+        {
+            ++saves;
+            return TransientRepository::saveShot(id, result);
+        }
+    };
+    auto scheduler = schedulerFor(device);
+    auto persistence = persistenceFor(device);
+    auto repo = std::make_shared<Repository>();
+    persistence->setShotRepository(repo);
+    struct Counts { std::atomic<int> plays{0}, sequences{0}; };
+    auto completed = std::make_shared<Counts>();
+    std::shared_ptr<STI::Device::DeviceMessageReceiver> receiver;
+    REQUIRE(device.getMessageReceiver(receiver));
+    receiver->addListener<STI::Device::EngineJobUpdateDeviceMessage>(device.getID(), "callback",
+        [completed](const auto& message) {
+            if (message->getTargetList() != EventEngineJobList::Completed) return;
+            if (message->getJobID().type == EventEngineJobType::Play) ++completed->plays;
+            if (message->getJobID().type == EventEngineJobType::Sequence) ++completed->sequences;
+        });
+
+    const auto source = makeSource();
+    // A fresh shot on the same single engine must still play after cancellation.
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        CAPTURE(attempt);
+        auto id = scheduler->addSequence(makeSequence(source), source).seqid;
+        auto event = std::make_shared<Event>(1'000'000.0);
+        event->scheduler = scheduler.get();
+        event->sequence = id;
+        event->action = attempt == 1 ? action : PlayAction::Read;
+        device.event = event;
+        auto parse = scheduler->parse(makeSequenceShot(*scheduler, device.getID(), source), firstEntry(id));
+        REQUIRE(waitForParseTerminal(*scheduler, parse.pid) == EngineJobStatus::Completed);
+        auto play = scheduler->play(parse.pid, source);
+        REQUIRE(play.status == EngineJobStatus::New);
+        for (int i = 0; i < 200 && !event->returned; ++i) std::this_thread::sleep_for(10ms);
+        REQUIRE(event->returned);
+        scheduler->waitForSettlement(play.sid);
+        for (int i = 0; i < 200 && completed->sequences < attempt; ++i) std::this_thread::sleep_for(10ms);
+
+        const bool canceled = event->action != PlayAction::Read;
+        const bool whole = event->action == PlayAction::CancelSequence;
+        CHECK(scheduler->getStatus(play.sid) == (canceled ? EngineJobStatus::Canceled : EngineJobStatus::Completed));
+        CHECK(scheduler->getStatus(id) == (whole ? EngineJobStatus::Canceled : EngineJobStatus::Completed));
+        std::shared_ptr<SequenceResult> result;
+        REQUIRE(persistence->getSequenceResult(id, result));
+        REQUIRE(result->finalized);
+        CHECK(result->canceled == whole);
+        const auto& row = result->outcomes.at(SequenceIndex(0, 0));
+        CHECK(row.execution == (canceled ? SequenceExecution::Canceled : SequenceExecution::Completed));
+        CHECK(row.save == SequenceSave::Saved);
+        CHECK(event->plays == 1);
+        CHECK(event->collections == 1);
+        CHECK_FALSE(event->outOfOrder);
+        CHECK(repo->saves == attempt);
+        CHECK(completed->plays == attempt);
+        CHECK(completed->sequences == attempt);
+    }
+}
+
+TEST_CASE("playEvent reads running jobs", "[eventengine][sequence][playcallback]")
+{
+    checkPlayCallback(PlayAction::Read);
+}
+
+TEST_CASE("playEvent cancels its active play", "[eventengine][sequence][playcallback]")
+{
+    checkPlayCallback(PlayAction::CancelPlay);
+}
+
+TEST_CASE("playEvent cancels its enclosing sequence", "[eventengine][sequence][playcallback]")
+{
+    checkPlayCallback(PlayAction::CancelSequence);
+}
+
+TEST_CASE("External stop waits for playEvent to return", "[eventengine][playcallback]")
+{
+    using namespace std::chrono_literals;
+    struct Event : NoopEvent {
+        using NoopEvent::NoopEvent;
+        std::promise<void> entered, release;
+        std::atomic<bool> finished{false};
+        bool stoppedAfterPlay = false;
+        void playEvent() override
+        {
+            entered.set_value();
+            release.get_future().wait_for(3s);
+            finished = true;
+        }
+        void stopEvent() override { stoppedAfterPlay = finished; }
+    } event(0);
+    auto playing = std::async(std::launch::async, [&] { event.play(); });
+    REQUIRE(event.entered.get_future().wait_for(1s) == std::future_status::ready);
+    std::promise<void> stopping;
+    auto stop = std::async(std::launch::async, [&] {
+        stopping.set_value();
+        event.stop();
+    });
+    REQUIRE(stopping.get_future().wait_for(1s) == std::future_status::ready);
+    CHECK(stop.wait_for(50ms) == std::future_status::timeout);
+    event.release.set_value();
+    playing.get();
+    stop.get();
+    CHECK(event.stoppedAfterPlay);
+}
+
 TEST_CASE("Sequence scheduler seals an open scan during a save and publishes once", "[eventengine][sequence]")
 {
     SequenceModeDevice device("SequenceSave", 33, "Interleaved");

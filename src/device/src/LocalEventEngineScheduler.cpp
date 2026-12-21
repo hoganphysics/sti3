@@ -670,6 +670,9 @@ PlayJobStatus LocalEventEngineScheduler::play(const ParseID& key, const EngineJo
     //assigned to that same engine, so the PlayComplete dispatch reads them
     //directly off the engine — no scheduler-side stash and no play-job copy.
 
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    if (localDevice) localDevice->getPostProcessingManager(manager);
+    auto origin = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(manager);
     std::lock_guard lock(jobMutex);
     if (jobID.pid.shotType == ShotType::SequenceEntry) {
         std::shared_ptr<SequenceJob> owner;
@@ -679,9 +682,23 @@ PlayJobStatus LocalEventEngineScheduler::play(const ParseID& key, const EngineJo
         }
     }
     metadata.owner = localDeviceID;
+    if (origin) metadata.admission = origin->nextAdmission();
     enqueueJob(jobID, job, std::move(metadata));
 
     return playJobStatus;
+}
+
+bool LocalEventEngineScheduler::needsLocalSnapshot(const std::vector<PostProcessRequest>& requests) const
+{
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    if (!localDevice || !localDevice->getPostProcessingManager(manager)) return false;
+    auto local = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(manager);
+    if (!local) return false;
+    for (const auto& request : requests) {
+        if (request.target().device().deviceID() == localDeviceID &&
+            local->isIsolatedTarget(request.target().name())) return true;
+    }
+    return false;
 }
 
 std::vector<STI::Engine::PostProcessAdmission> LocalEventEngineScheduler::distributePostProcessing(const std::vector<PostProcessRequest>& requests,
@@ -699,14 +716,24 @@ std::vector<STI::Engine::PostProcessAdmission> LocalEventEngineScheduler::distri
 
     auto origin = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(manager);
     std::shared_ptr<SequenceInputs> inputs;
-    if (jobOwnerID == localDeviceID && shotID.parseID.shotType == ShotType::SequenceEntry) {
+    AnalysisCursor admission;
+    if (jobOwnerID == localDeviceID) {
         std::lock_guard lock(jobMutex);
         std::shared_ptr<SequenceJob> job;
-        if (getActiveSequenceJob(shotID.parseID.sequenceEntryID.seqID, job)) inputs = job->inputs;
+        if (auto it = jobMetadata.find(EngineJobID(shotID));
+            it != jobMetadata.end() && sameAnalysisDevice(jobOwnerID, localDeviceID))
+            admission = it->second.admission;
+        if (shotID.parseID.shotType == ShotType::SequenceEntry &&
+            getActiveSequenceJob(shotID.parseID.sequenceEntryID.seqID, job)) inputs = job->inputs;
     }
     for (std::size_t i = 0; i < requests.size(); ++i) {
         auto request = requests[i];
         const auto target = request.target().device().deviceID();
+        if (admission.order) {
+            auto& route = request.identity.preview;
+            route.cursor = admission;
+            if (route.target.empty()) route.target = target;
+        }
         // Resolve retries against the original invocation before registering
         // any metadata, even when the caller supplies an explicit ID.
         const bool registerAtOwner = inputs && origin;
@@ -820,7 +847,7 @@ void LocalEventEngineScheduler::resolveAnalysis(std::vector<SequenceAnalysis>& r
     }
 }
 
-void LocalEventEngineScheduler::dispatchAnalysis(const PendingUpdate& update) const
+void LocalEventEngineScheduler::dispatchAnalysis(const PendingUpdate& update)
 {
     using namespace STI::Device;
     auto origin = std::dynamic_pointer_cast<LocalPostProcessingManager>(analysisOrigin.lock());
@@ -829,6 +856,11 @@ void LocalEventEngineScheduler::dispatchAnalysis(const PendingUpdate& update) co
         auto destination = origin;
         std::shared_ptr<STI::Device::Device> partner;
         const auto& target = invocation.request.target.device();
+        auto& route = invocation.preview;
+        route.cursor = update.finalized ? update.finalized->admission : update.admission;
+        if (target.isAbstract()) route.diagnostic = "Missing or ambiguous device " + target.name();
+        else route.target = target.deviceID();
+        DeviceID selected = localDeviceID;
         if (target.isAbstract()) {
             if (invocation.error.empty()) invocation.error = "Missing or ambiguous device " + target.name();
         }
@@ -837,6 +869,8 @@ void LocalEventEngineScheduler::dispatchAnalysis(const PendingUpdate& update) co
             std::shared_ptr<STI::Device::Device> device;
             std::shared_ptr<PostProcessingManager> manager;
             if (collection && collection->get(target.deviceID(), device) && device) {
+                try { selected = device->getID(); }
+                catch (...) { route.diagnostic = "Unable to confirm sequence destination"; }
                 if (!std::dynamic_pointer_cast<LocalDevice>(device)) partner = device;
                 else if (device->getPostProcessingManager(manager))
                     destination = std::dynamic_pointer_cast<LocalPostProcessingManager>(manager);
@@ -846,6 +880,31 @@ void LocalEventEngineScheduler::dispatchAnalysis(const PendingUpdate& update) co
                 destination = origin;
                 if (invocation.error.empty()) invocation.error = "Sequence target device unavailable locally or through partners";
             }
+        }
+        if (!target.isAbstract()) {
+            if (!sameAnalysisDevice(route.target, selected))
+                route.diagnostic = "Unavailable or conflicting sequence destination";
+            else route.target = selected;
+        }
+        // Report acquisition even for targets without an onEntry hook.
+        for (const auto& event : update.progress) {
+            auto progress = std::make_shared<SequenceAnalysisUpdateMessage>(DeviceTrace(localDeviceID));
+            progress->owner = localDeviceID;
+            progress->seqid = event.seqid;
+            progress->requestId = invocation.requestId;
+            progress->targetName = invocation.request.target.name();
+            progress->finished = event.finished;
+            progress->total = event.total;
+            if (invocation.request.collect) progress->collection = "requested";
+            try {
+                auto preview = std::make_shared<AnalysisPreviewMessage>(DeviceTrace(localDeviceID));
+                preview->state = *progress;
+                preview->route = route;
+                preview->key = invocation.request.key;
+                sendMessage(progress);
+                sendMessage(preview);
+            }
+            catch (...) { /* A display failure must not interrupt dispatch. */ }
         }
         if (!destination) continue;
         if (update.finalized)
@@ -916,6 +975,8 @@ void LocalEventEngineScheduler::addSequenceJob(const std::shared_ptr<SequenceJob
     std::unique_lock<std::mutex> jobLock(jobMutex);
 
     if (job != 0) {
+        if (auto origin = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(analysisOrigin.lock()))
+            job->admission = origin->nextAdmission();
         queuedSequenceJobs.add(job->jobID, job);
 
         auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
@@ -1500,6 +1561,7 @@ void LocalEventEngineScheduler::completeSequenceJob(const std::shared_ptr<Sequen
         auto& update = pendingUpdates.emplace_back();
         update.progress = std::move(events);
         update.recipients = job->analysis;
+        update.admission = job->admission;
         jobCondition.notify_all();
     }
     if (!job->finalize()) return;

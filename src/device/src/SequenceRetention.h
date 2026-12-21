@@ -11,8 +11,8 @@ class SequenceCollection;
 class SequenceRetention;
 class ShotRepository;
 
-// Duplicate mutable measurement metadata while leaving pixels on disk.
-std::shared_ptr<ShotResult> copySequenceShot(const ShotResult& source);
+// Duplicate mutable measurement metadata and optionally copy binary payloads for parallel callbacks.
+std::shared_ptr<ShotResult> copySequenceShot(const ShotResult& source, bool privatePayload = false);
 
 using FileSizes = std::map<std::string, uintmax_t>;
 

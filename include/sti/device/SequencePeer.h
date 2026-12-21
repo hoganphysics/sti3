@@ -58,6 +58,7 @@ namespace STI::Device {
 struct SequenceReply {
     Utils::MetaData results;
     std::string error;
+    DeviceID executor;
 };
 
 // A scheduler may still submit ordinary shot work when retention is full.

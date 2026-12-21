@@ -12,6 +12,22 @@ namespace STI
 
 namespace Network
 {
+inline TNetwork::TAnalysisRoute toWire(const Engine::AnalysisRoute& route)
+{
+    TNetwork::TAnalysisRoute wire;
+    wire.cursor.incarnation = route.cursor.incarnation.c_str();
+    wire.cursor.runOrder = route.cursor.order;
+    wire.target = convert<Device::DeviceID, TNetwork::TDeviceID>(route.target);
+    wire.diagnostic = route.diagnostic.c_str();
+    return wire;
+}
+
+inline Engine::AnalysisRoute fromWire(const TNetwork::TAnalysisRoute& wire)
+{
+    return {{wire.cursor.incarnation.in(), wire.cursor.runOrder},
+        convert<TNetwork::TDeviceID, Device::DeviceID>(wire.target), wire.diagnostic.in()};
+}
+
 inline TNetwork::TPostProcessIdentity toWire(const Engine::PostProcessIdentity& id)
 {
     TNetwork::TPostProcessIdentity wire;

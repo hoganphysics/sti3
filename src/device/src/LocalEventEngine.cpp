@@ -18,6 +18,7 @@
 #include <sti/engine/EngineTriggerTarget.h>
 #include <sti/engine/FullShotResult.h>
 #include <sti/engine/Measurement.h>
+#include <sti/utils/Image.h>
 #include <sti/engine/ParsedDependencyTree.h>
 #include <sti/engine/ParseResult.h>
 #include <sti/engine/RawEventGroup.h>
@@ -76,6 +77,60 @@ using STI::Engine::EnginePlayingMessage;
 using STI::Engine::EventEngine;
 
 namespace {
+
+// Saving replaces binary values with file IDs and drains image buffers.
+// Copy only resident bytes, including borrowed camera buffers, without
+// materializing streams or invoking any Python code on the play thread.
+std::shared_ptr<STI::Utils::BinaryData> snapshotBytes(const std::shared_ptr<STI::Utils::BinaryData>& source)
+{
+	char* bytes = nullptr;
+	if (!source || !source->hasLocalData() || !source->getBytes(bytes)) return {};
+	auto copy = std::make_shared<STI::Utils::BinaryData>();
+	std::copy_n(bytes, source->bytes(), copy->allocate<char>(source->bytes()));
+	return copy;
+}
+
+STI::Utils::MixedValue snapshotValue(const STI::Utils::MixedValue& value)
+{
+	using namespace STI::Utils;
+	if (value.getType() == MixedValueType::Binary) return snapshotBytes(value.getBinary());
+	if (value.getType() == MixedValueType::Image) {
+		auto image = value.getImage();
+		std::shared_ptr<BinaryData> pixels;
+		if (!image || !image->getData(pixels)) return std::shared_ptr<Image>{};
+		auto copy = std::make_shared<Image>();
+		copy->setWidth(image->getWidth()).setHeight(image->getHeight());
+		copy->setImageData(snapshotBytes(pixels));
+		return copy;
+	}
+	if (value.getType() == MixedValueType::Vector) {
+		std::vector<MixedValue> items;
+		for (const auto& item : value.getVector()) items.push_back(snapshotValue(item));
+		MixedValue result;
+		result.setValue(items);
+		return result;
+	}
+	return value;
+}
+
+std::shared_ptr<ShotResult> snapshotMeasurements(const ShotResult& source)
+{
+	using namespace STI::Engine;
+	auto snapshot = std::make_shared<ShotResult>();
+	snapshot->sid = source.sid;
+	snapshot->measurements = std::make_shared<MeasurementMap>();
+	if (!source.measurements) return snapshot;
+	for (const auto& [device, measurements] : *source.measurements) {
+		auto& copies = (*snapshot->measurements)[device];
+		for (const auto& measurement : measurements) {
+			if (!measurement || !measurement->dataReady()) return {};
+			auto copy = std::make_shared<Measurement>(*measurement);
+			copy->setMeasurementResult(snapshotValue(measurement->data()));
+			copies.push_back(std::move(copy));
+		}
+	}
+	return snapshot;
+}
 
 bool isPlayState(STI::Engine::EngineState state)
 {
@@ -630,6 +685,8 @@ void LocalEventEngine::resolvePostProcessRequests(const std::shared_ptr<RawEvent
 			auto& resolved = resolvedPostProcessRequests.emplace_back(resolvedTarget, request.options(), request.trace());
 			resolved.typedOptions = request.typedOptions;
 			resolved.identity = {"post/" + std::to_string(position), position, request.identity.key};
+            // Preserve the declaration for validation even if canonical lookup ignored the server.
+            resolved.identity.preview.target = request.target().device().deviceID();
 		}
 		else {
 			//Non-fatal: record separately and warn. Never touches missingTargets /
@@ -1670,6 +1727,7 @@ void LocalEventEngine::play(EventEngineJob& job)
 	}
 
 	// Report the owner save independently of XML updates and the play job status.
+	std::shared_ptr<ShotResult> analysisShot;
 	SequenceOutcome outcome;
 	outcome.saveReason = "Shot result unavailable";
 	std::shared_ptr<FullShotResult> cachedShot;
@@ -1699,6 +1757,15 @@ void LocalEventEngine::play(EventEngineJob& job)
 				outcome.execution = status == ShotResultStatus::CanceledByUser
 					? SequenceExecution::Canceled : SequenceExecution::PlayFailed;
 				outcome.reason = ShotResultStatusToString(status);
+			}
+			if (isJobOwner && scheduler && !resolvedPostProcessRequests.empty() &&
+				scheduler->needsLocalSnapshot(resolvedPostProcessRequests)) {
+				try {
+					analysisShot = snapshotMeasurements(*cachedShot->shotResult);
+				} catch (const std::bad_alloc&) {
+					// Continue saving. Admission reports missing local input.
+					analysisShot.reset();
+				}
 			}
 		}
 		if (jobID.sid.parseID.shotType != ShotType::SequenceEntry) {
@@ -1752,7 +1819,15 @@ void LocalEventEngine::play(EventEngineJob& job)
 	// A parse can be played repeatedly. Keep its declarations until reset and
 	// scope each dispatch to the ShotID of this play.
 	if (isJobOwner && scheduler != nullptr && !resolvedPostProcessRequests.empty()) {
-		scheduler->distributePostProcessing(resolvedPostProcessRequests, dependencyTree,
+		auto requests = resolvedPostProcessRequests;
+		// Preserve additional devices collected during save without replacing
+		// the owner's pre-save measurements. Only admitted work pins the copy.
+		if (analysisShot && cachedShot && cachedShot->shotResult && cachedShot->shotResult->measurements) {
+			for (const auto& [device, values] : *cachedShot->shotResult->measurements)
+				analysisShot->measurements->try_emplace(device, values);
+		}
+		for (auto& request : requests) request.identity.localShot = analysisShot;
+		scheduler->distributePostProcessing(requests, dependencyTree,
 											jobID.sid, job.getJobOwner());
 	}
 

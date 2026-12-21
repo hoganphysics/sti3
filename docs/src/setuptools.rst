@@ -31,6 +31,24 @@ After installation, verify the Python package:
 
    python -c "import stipy; import stipy.stidevicepy; print(stipy.__file__)"
 
+Time zones for scheduled tasks
+------------------------------
+
+``AppointmentTask`` uses the machine's local time zone. On Unix builds made
+with GCC before 13, STI3 reads the operating system's compiled zoneinfo
+offline. No user cache or download is required.
+
+On Linux, include the distribution's ``tzdata`` package in the runtime
+image and configure the local zone, for example by linking
+``/etc/localtime`` to ``/usr/share/zoneinfo/Etc/UTC`` for UTC. The fallback
+looks in ``/usr/share/zoneinfo`` (or its ``uclibc`` subdirectory). Installing
+data only in a Conda environment is insufficient. On macOS the fallback
+uses the zoneinfo directory identified by the ``/etc/localtime`` symlink.
+
+Windows builds require a compiler and standard library with native C++20
+time zone support. Native builds, including the GCC 15 Linux Conda recipe,
+use ``std::chrono`` and its platform time zone data.
+
 What gets installed
 -------------------
 

@@ -1,5 +1,7 @@
 #include "convert/Convert_PostProcessing.h"
 #include "TEventEngineScheduler_i.h"
+#include "convert/Convert_SequenceAnalysis.h"
+#include "RemoteShot.h"
 
 #include <sti/device/Device.h>
 #include <sti/device/DeviceID.h>
@@ -144,6 +146,33 @@ TAddSequenceStatus* TEventEngineScheduler_i::addSequence(const TSequence& tSeque
 	return tAddSequenceStatus._retn();
 }
 
+TAddSequenceStatus* TEventEngineScheduler_i::addSequenceV4(
+    const TSequence& data, const TEngineJobSourceID& source, const TSequenceDeclarations& declarations)
+{
+    std::shared_ptr<Sequence> sequence;
+    if (!engineScheduler || !convert(data, sequence)) throw CORBA::BAD_PARAM();
+    sequence->sequenceAnalysis = Network::fromWire(declarations);
+    auto status = engineScheduler->addSequence(sequence, convert<TEngineJobSourceID, EngineJobSourceID>(source));
+    TAddSequenceStatus_var result(new TAddSequenceStatus);
+    convert(status, result.inout());
+    return result._retn();
+}
+
+TParseJobStatus* TEventEngineScheduler_i::parseSeqV4(
+    const TShot& shot, const TSequenceEntryID& entry, CORBA::Boolean indexed,
+    const TSequenceDeclarations& declarations)
+{
+    if (!engineScheduler || CORBA::is_nil(shot.shotCallback)) throw CORBA::BAD_PARAM();
+    auto parsed = std::make_shared<Network::RemoteShot>(
+        convert<TShotConfig, Engine::ShotConfig>(shot.shotConfig), shot.shotCallback,
+        Network::fromWire(declarations));
+    auto id = convert<TSequenceEntryID, SequenceEntryID>(entry);
+    auto status = indexed ? engineScheduler->parse(parsed, id) : engineScheduler->parse(parsed, id.seqID);
+    TParseJobStatus_var result(new TParseJobStatus);
+    convert(status, result.inout());
+    return result._retn();
+}
+
 void TEventEngineScheduler_i::closeSequence(const ::STI::TNetwork::TSequenceID& seqid)
 {
     if (engineScheduler != 0) {
@@ -267,10 +296,20 @@ void TEventEngineScheduler_i::addJob(const ::STI::TNetwork::TEventEngineJob& new
 STI::TNetwork::TPostProcessAdmissions* TEventEngineScheduler_i::distributePostProcessingV2(const TPostProcessRequestSeq& requests, const TEventEngineDependencyTree& tree,
 													   const TShotID& shotID, const TDeviceID& jobOwnerID)
 {
+    return distributePostProcessingV5(requests, tree, shotID, jobOwnerID, TAnalysisRoutes{});
+}
+
+STI::TNetwork::TPostProcessAdmissions* TEventEngineScheduler_i::distributePostProcessingV5(
+    const TPostProcessRequestSeq& requests, const TEventEngineDependencyTree& tree,
+    const TShotID& shotID, const TDeviceID& jobOwnerID, const TAnalysisRoutes& previews)
+{
 	if (engineScheduler != 0) {
 
 		std::vector<PostProcessRequest> localRequests;
 		convert<TPostProcessRequest, PostProcessRequest>(requests, localRequests);
+        if (previews.length() == localRequests.size())
+            for (CORBA::ULong i = 0; i < previews.length(); ++i)
+                localRequests[i].identity.preview = STI::Network::fromWire(previews[i]);
 
 		auto localTree = std::make_shared<EventEngineDependencyTree>();
 		convert<TEventEngineDependencyTree, EventEngineDependencyTree>(tree, *localTree);

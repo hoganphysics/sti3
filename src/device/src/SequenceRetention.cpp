@@ -8,6 +8,7 @@
 #include <sti/engine/ShotResult.h>
 #include <sti/utils/BinaryData.h>
 #include <sti/utils/Image.h>
+#include <set>
 #include <filesystem>
 #include <limits>
 
@@ -99,13 +100,29 @@ struct Payload {
     }
 };
 
-void detachImages(Utils::MixedValue& value)
+void detachData(Utils::MixedValue& value, bool privatePayload,
+                std::set<const Utils::Image*>& ancestors)
 {
     if (value.getType() == Utils::MixedValueType::Vector) {
-        for (auto& item : value.vec()) detachImages(item);
+        for (auto& item : value.vec()) detachData(item, privatePayload, ancestors);
+    } else if (privatePayload && value.getType() == Utils::MixedValueType::Binary) {
+        if (auto data = value.getBinary()) value.setValue(data->clone());
     } else if (value.getType() == Utils::MixedValueType::Image) {
         auto source = value.getImage();
         if (!source) return;
+        if (privatePayload) {
+            if (!ancestors.insert(source.get()).second)
+                throw std::runtime_error("Cyclic image metadata");
+            auto image = std::make_shared<Utils::Image>(*source);
+            std::shared_ptr<Utils::BinaryData> pixels;
+            if (source->getData(pixels)) image->setImageData(pixels->clone());
+            auto metadata = source->metaData.getMetaData();
+            detachData(metadata, true, ancestors);
+            image->metaData = Utils::MetaData(metadata);
+            ancestors.erase(source.get());
+            value.setValue(image);
+            return;
+        }
         // Reused FileIDs can leave pixels cached on the second image. The
         // Image copy constructor would keep those pixels alive with the pin.
         auto image = std::make_shared<Utils::Image>(source->getFileID());
@@ -119,7 +136,7 @@ void detachImages(Utils::MixedValue& value)
 
 } // namespace
 
-std::shared_ptr<ShotResult> copySequenceShot(const ShotResult& source)
+std::shared_ptr<ShotResult> copySequenceShot(const ShotResult& source, bool privatePayload)
 {
     auto result = std::make_shared<ShotResult>(source);
     if (!source.measurements) return result;
@@ -127,11 +144,21 @@ std::shared_ptr<ShotResult> copySequenceShot(const ShotResult& source)
     for (auto& [device, values] : *result->measurements) {
         for (auto& measurement : values) {
             if (!measurement) continue;
-            // Measurement's copy constructor intentionally resets its result.
-            auto copy = std::make_shared<Measurement>(*measurement);
+            // The playback copy constructor drops both the result and its file
+            // server. Only parallel callbacks need the live attachment source.
+            std::shared_ptr<Measurement> copy;
+            Utils::MixedValue data;
+            if (privatePayload) {
+                copy = std::make_shared<Measurement>();
+                *copy = *measurement;
+                copy->extractMeasurementResult(data);
+            } else {
+                copy = std::make_shared<Measurement>(*measurement);
+                if (measurement->dataReady()) data = measurement->data();
+            }
             if (measurement->dataReady()) {
-                auto data = measurement->data();
-                detachImages(data);
+                std::set<const Utils::Image*> ancestors;
+                detachData(data, privatePayload, ancestors);
                 copy->setMeasurementResult(std::move(data));
             }
             measurement = std::move(copy);
@@ -424,6 +451,38 @@ size_t SequenceCollection::pending(const std::shared_ptr<CollectionSignal>& sign
     return exceeded ? 0 : outstanding;
 }
 
+std::vector<const SequenceCollection::Slot*> SequenceCollection::slotsAtLocked(
+    const ShotID& shot, Clock::time_point cutoff) const
+{
+    std::vector<const Slot*> slots;
+    if (auto entry = entries.find(shot); entry != entries.end()) {
+        for (const auto& [id, slot] : entry->second)
+            if (slot.admitted <= cutoff) slots.push_back(&slot);
+    }
+    if (auto history = retired.find(shot); history != retired.end()) {
+        for (const auto& [end, slot] : history->second)
+            if (slot.admitted <= cutoff && cutoff < end) slots.push_back(&slot);
+    }
+    return slots;
+}
+
+// Inspect the same slots as rows() without copying result payloads on the
+// scheduler or wait coordinator. Each consumer has its own deadline.
+std::string SequenceCollection::availability(const SequenceResult& snapshot, Clock::time_point cutoff) const
+{
+    std::lock_guard lock(mutex);
+    if (exceeded && *exceeded <= cutoff) return "unavailable";
+    for (const auto& [index, outcome] : snapshot.outcomes) {
+        auto shot = snapshot.shots.find(index);
+        if (shot == snapshot.shots.end()) return "partial";
+        auto slots = slotsAtLocked(shot->second, cutoff);
+        if (slots.empty()) return "partial";
+        for (auto slot : slots)
+            if (slot->settled > cutoff || slot->match.status != "ok") return "partial";
+    }
+    return "ready";
+}
+
 std::vector<SequenceRow> SequenceCollection::rows(const SequenceResult& snapshot,
                                                    Clock::time_point cutoff) const
 {
@@ -434,28 +493,19 @@ std::vector<SequenceRow> SequenceCollection::rows(const SequenceResult& snapshot
         SequenceRow row{index, {}, outcome};
         if (auto shot = snapshot.shots.find(index); shot != snapshot.shots.end()) {
             row.shotID = shot->second;
-            auto entry = entries.find(shot->second);
-            if (entry != entries.end()) {
-                std::vector<const Slot*> ordered;
-                for (const auto& [id, slot] : entry->second)
-                    if (slot.admitted <= cutoff) ordered.push_back(&slot);
-                if (auto history = retired.find(shot->second); history != retired.end()) {
-                    for (const auto& [end, slot] : history->second)
-                        if (slot.admitted <= cutoff && cutoff < end) ordered.push_back(&slot);
-                }
-                std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) {
-                    return a->order < b->order;
-                });
-                for (auto slot : ordered) {
-                    auto& match = row.matches.emplace_back(slot->match);
-                    match.options = copySequenceMetadata(match.options);
-                    if (slot->settled > cutoff || match.status.empty()) {
-                        match.status = "timeout";
-                        match.result.reset();
-                        match.error = "Collection deadline elapsed";
-                    } else if (match.result) {
-                        match.result = copySequenceMetadata(*match.result);
-                    }
+            auto ordered = slotsAtLocked(shot->second, cutoff);
+            std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) {
+                return a->order < b->order;
+            });
+            for (auto slot : ordered) {
+                auto& match = row.matches.emplace_back(slot->match);
+                match.options = copySequenceMetadata(match.options);
+                if (slot->settled > cutoff || match.status.empty()) {
+                    match.status = "timeout";
+                    match.result.reset();
+                    match.error = "Collection deadline elapsed";
+                } else if (match.result) {
+                    match.result = copySequenceMetadata(*match.result);
                 }
             }
         }

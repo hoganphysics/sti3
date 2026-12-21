@@ -256,6 +256,14 @@ std::shared_ptr<STI::Device::VersionManager> DevicePy::getVersionManager()
     return manager;
 }
 
+std::pair<std::string, std::uint64_t> DevicePy::getAnalysisCursor()
+{
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    if (!device_ || !device_->getPostProcessingManager(manager) || !manager) return {};
+    auto cursor = manager->analysisCursor();
+    return {cursor.incarnation, cursor.order};
+}
+
 std::vector<STI::Device::PostProcessingTargetInfo> DevicePy::getPostProcessingSequenceTargets()
 {
     auto device = currentDevice();

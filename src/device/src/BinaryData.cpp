@@ -75,6 +75,7 @@ void BinaryData::clear()
     retainedStreams.clear();
     clearer = nullptr;
     getType = nullptr;
+    copyElements = nullptr;
 }
 
 bool BinaryData::operator==(const BinaryData& other) const
@@ -129,6 +130,21 @@ void BinaryData::swap(BinaryData& other)
 
     std::swap(clearer, other.clearer);
     std::swap(getType, other.getType);
+    std::swap(copyElements, other.copyElements);
+}
+
+std::shared_ptr<BinaryData> BinaryData::clone() const
+{
+    auto result = std::make_shared<BinaryData>();
+    char* data = nullptr;
+    if (getBytes(data)) {
+        if (!copyElements) throw std::runtime_error("Cannot copy binary element type");
+        copyElements(*result, data, bytes());
+    } else if (bytes() || hasStream()) {
+        throw std::runtime_error("Cannot read binary data");
+    }
+    result->setMetadata(length(), wordsize());
+    return result;
 }
 
 bool BinaryData::getBytes(char*& data) const

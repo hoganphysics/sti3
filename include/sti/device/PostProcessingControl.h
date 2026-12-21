@@ -17,7 +17,16 @@ struct PendingCollection
     std::size_t pending;
 };
 
-struct PostProcessingState
+struct PostProcessingRun
+{
+    std::string phase = "idle";
+    std::uint64_t run = 0;
+    std::uint64_t elapsedMs = 0;
+    bool stalled = false;
+    bool cancellationRequested = false;
+};
+
+struct PostProcessingState : PostProcessingRun
 {
     std::size_t capacity = 64;
     unsigned fetchTimeoutMs = 30000;
@@ -25,11 +34,8 @@ struct PostProcessingState
     std::size_t queueDepth = 0;
     std::size_t outstandingRoutes = 0;
     std::size_t records = 0;
-    std::string phase = "idle";
-    std::uint64_t run = 0;
-    std::uint64_t elapsedMs = 0;
-    bool stalled = false;
-    bool cancellationRequested = false;
+    std::size_t workers = 1;
+    std::vector<PostProcessingRun> activeRuns;
     bool stopped = false;
 };
 
@@ -39,6 +45,7 @@ class PostProcessingControl
 {
 public:
     virtual ~PostProcessingControl() = default;
+    virtual void setPostProcessingWorkers(int n) = 0;
     virtual void configure(std::size_t capacity, unsigned fetchTimeoutMs, unsigned fitTimeoutMs) = 0;
     virtual PostProcessingState state() const = 0;
     virtual std::vector<PendingCollection> pendingCollections() const = 0;

@@ -12,9 +12,14 @@
 #include <sti/device/DeviceMessageListenerGroup.h>
 #include <sti/device/DeviceID.h>
 #include <sti/device/PersistenceManager.h>
+#include <sti/engine/RawEvent.h>
+#include <sti/engine/RawEventTarget.h>
+#include <sti/utils/VirtualFileHolder.h>
 #include <sti/engine/ShotID.h>
 #include <sti/engine/ShotResult.h>
 #include <sti/utils/MetaData.h>
+#include <sti/utils/BinaryData.h>
+#include <sti/utils/Image.h>
 
 #include <atomic>
 #include <future>
@@ -979,4 +984,441 @@ TEST_CASE("Cancel retrieval then recover from an image mean callback timeout", "
     manager.stop();
     CHECK(calls == 2);
     CHECK(pm->fetches == 3);
+}
+
+TEST_CASE("Isolated timeout settles once without stalling queued work or retaining shots",
+          "[postprocessing][localdevice][isolated]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    std::atomic<int> calls{0};
+    bool cleanupRequested = false, lateCancelAccepted = false;
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, nullptr);
+    manager.configure(4, 5000, 5);
+    manager.addTypedTarget("analysis", [&](const auto&, const auto&, const auto*) {
+        if (++calls == 1) {
+            std::this_thread::sleep_for(50ms);  // longer than the in-process watchdog
+            auto run = manager.state().run;
+            manager.recordIsolatedTimeout(run, "execution_timeout");
+            cleanupRequested = manager.state().cancellationRequested;
+            lateCancelAccepted = manager.cancel(run);
+            throw std::runtime_error("late cleanup error");
+        }
+        return MetaData{};
+    }, "", true);
+
+    auto shot = makeShotResult();
+    auto id = shot->sid;
+    STI::Engine::PostProcessIdentity identity;
+    identity.localShot = shot;
+    for (auto key : {"upper", "lower", "next"}) {
+        identity.requestId = key;
+        REQUIRE(manager.admit("analysis", id, makeDeviceID(), {}, identity) == Admission::Accepted);
+    }
+    shot.reset();
+    REQUIRE(recorder->waitFor(3, 3s));
+    identity.requestId = "upper";
+    CHECK(manager.admit("analysis", id, makeDeviceID(), {}, identity) == Admission::Duplicate);
+    manager.stop();
+    CHECK(identity.localShot.expired());
+    CHECK(calls == 3);
+    CHECK(cleanupRequested);
+    CHECK_FALSE(lateCancelAccepted);
+    std::lock_guard guard(recorder->mutex);
+    REQUIRE(recorder->received.size() == 3);
+    std::set<std::string> ids;
+    for (const auto& message : recorder->received) {
+        CHECK(ids.insert(message->identity.requestId).second);
+        if (message->identity.requestId == "upper") {
+            CHECK(message->status == PostProcessingStatus::Failed);
+            CHECK(message->errorMessage == "execution_timeout");
+        } else CHECK(message->status == PostProcessingStatus::Success);
+    }
+}
+
+TEST_CASE("Shot workers isolate same-shot requests and cancel only the selected run", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> release[4], entered[4];
+    std::uint64_t runs[4]{};
+    std::atomic<int> canceled{0};
+    auto pm = makeStubPersistence();
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, pm);
+    REQUIRE(manager.state().workers == 1);
+    REQUIRE_THROWS_AS(manager.setPostProcessingWorkers(0), std::invalid_argument);
+    manager.setPostProcessingWorkers(4);
+    manager.configure(1, 5000, 15000);
+    manager.addPostProcessingTarget("mean", [&](const auto& result, const MetaData& options) {
+        int index = static_cast<int>(options.getMetaData("index").getDouble());
+        if (index < 4) {
+            runs[index] = manager.state().run;
+            result->attributes[makeDeviceID()]["index"] = std::to_string(index);
+            entered[index].set_value();
+            release[index].get_future().wait_for(8s);
+            if (manager.state().cancellationRequested) ++canceled;
+            if (result->attributes.at(makeDeviceID()).at("index") != std::to_string(index))
+                throw std::runtime_error("shared shot");
+        }
+        return options;
+    });
+    REQUIRE_THROWS_AS(manager.setPostProcessingWorkers(2), std::logic_error);
+    ShotID shot;
+    auto submit = [&](unsigned i) {
+        MetaData options;
+        options.addMetaData("index", MixedValue(double(i)));
+        return manager.admit("mean", shot, makeDeviceID(), options, {std::to_string(i), i, "same"});
+    };
+    for (unsigned i = 0; i < 4; ++i) {
+        REQUIRE(submit(i) == Admission::Accepted);
+        REQUIRE(entered[i].get_future().wait_for(2s) == std::future_status::ready);
+    }
+    CHECK(manager.state().activeRuns.size() == 4);
+    CHECK(pm->shotResult->attributes.empty());
+    CHECK(submit(4) == Admission::Accepted);
+    CHECK(submit(5) == Admission::Rejected);
+    CHECK(submit(1) == Admission::Duplicate);
+    CHECK(manager.cancel(runs[1]));
+    CHECK_FALSE(manager.cancel(runs[1]));
+    release[3].set_value();
+    REQUIRE(recorder->waitFor(3, 3s)); // overflow, request 3, then queued request 4
+    CHECK_FALSE(manager.outcome(shot, "0"));
+    CHECK_FALSE(manager.cancel(runs[3]));
+    for (int i = 0; i < 3; ++i) release[i].set_value();
+    REQUIRE(recorder->waitFor(6, 3s));
+    manager.stop();
+    CHECK(canceled == 1);
+    for (unsigned i = 0; i < 6; ++i) {
+        auto result = manager.outcome(shot, std::to_string(i));
+        REQUIRE(result);
+        CHECK(result->identity.ordinal == i);
+        CHECK(result->identity.key == "same");
+        if (i == 1 || i == 5) CHECK(result->status == PostProcessingStatus::Failed);
+        else {
+            CHECK(result->status == PostProcessingStatus::Success);
+            CHECK(result->results.getMetaData("index").getDouble() == i);
+        }
+    }
+}
+
+TEST_CASE("Shot pool keeps serving until every worker stalls", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, makeStubPersistence());
+    manager.setPostProcessingWorkers(2);
+    manager.configure(4, 5000, 300);
+    manager.addPostProcessingTarget("slow", [&](const auto&, const auto&) {
+        gate.wait_for(8s);
+        return MetaData();
+    });
+    manager.addPostProcessingTarget("fast", [](const auto&, const auto&) { return MetaData(); });
+    ShotID shot;
+    REQUIRE(manager.admit("slow", shot, {}, {}, {"a"}) == Admission::Accepted);
+    REQUIRE(recorder->waitFor(1, 2s));
+    REQUIRE(manager.admit("fast", shot, {}, {}, {"b"}) == Admission::Accepted);
+    REQUIRE(recorder->waitFor(2, 2s));
+    CHECK(manager.outcome(shot, "b")->status == PostProcessingStatus::Success);
+    REQUIRE(manager.admit("slow", shot, {}, {}, {"c"}) == Admission::Accepted);
+    REQUIRE(manager.admit("fast", shot, {}, {}, {"d"}) == Admission::Accepted);
+    REQUIRE(recorder->waitFor(4, 2s));
+    CHECK(manager.admit("fast", shot, {}, {}, {"e"}) == Admission::Rejected);
+    CHECK(manager.admit("slow", shot, {}, {}, {"a"}) == Admission::Duplicate);
+    release.set_value();
+    manager.stop();
+    for (auto id : {"a", "c"}) CHECK(manager.outcome(shot, id)->errorMessage.find("timeout") != std::string::npos);
+    for (auto id : {"d", "e"}) CHECK(manager.outcome(shot, id)->errorMessage.find("stalled") != std::string::npos);
+    CHECK(manager.state().activeRuns.empty());
+}
+
+TEST_CASE("Default shot worker preserves FIFO and parallel workers join after callback stop", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    ShotID shot;
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic<int> calls{0};
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, makeStubPersistence());
+    auto submit = [&](int index) {
+        return manager.admit("mean", shot, {}, {}, {std::to_string(index)});
+    };
+    SECTION("Default FIFO") {
+        manager.addPostProcessingTarget("mean", [&](const auto&, const auto&) {
+            ++calls;
+            gate.wait_for(5s);
+            return MetaData();
+        });
+        for (int i = 0; i < 8; ++i) REQUIRE(submit(i) == Admission::Accepted);
+        release.set_value();
+        REQUIRE(recorder->waitFor(8, 3s));
+        manager.stop();
+        std::lock_guard guard(recorder->mutex);
+        for (int i = 0; i < 8; ++i) CHECK(recorder->received[i]->identity.requestId == std::to_string(i));
+    }
+    SECTION("Concurrent stops from four workers") {
+        manager.setPostProcessingWorkers(4);
+        manager.addPostProcessingTarget("mean", [&](const auto&, const auto&) {
+            ++calls;
+            gate.wait_for(5s);
+            manager.stop();
+            return MetaData();
+        });
+        for (int i = 0; i < 5; ++i) REQUIRE(submit(i) == Admission::Accepted);
+        for (int i = 0; i < 2000 && calls != 4; ++i) std::this_thread::sleep_for(1ms);
+        REQUIRE(calls == 4);
+        release.set_value();
+        REQUIRE(recorder->waitFor(5, 3s));
+        manager.stop();
+        CHECK(calls == 4);
+        CHECK(manager.state().stopped);
+        CHECK(manager.state().activeRuns.empty());
+        REQUIRE(manager.outcome(shot, "4"));
+        CHECK(manager.outcome(shot, "4")->status == PostProcessingStatus::Failed);
+        CHECK(submit(5) == Admission::Rejected);
+    }
+}
+
+TEST_CASE("Parallel shot workers detach cached image bytes from persistence", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    auto pm = makeStubPersistence();
+    auto pixels = std::make_shared<STI::Utils::BinaryData>();
+    pixels->allocate<char>(1)[0] = 42;
+    auto image = std::make_shared<STI::Utils::Image>();
+    image->setImageData(pixels);
+    auto measurement = std::make_shared<STI::Engine::Measurement>(1.0, 0, makeDeviceID(),
+        STI::Utils::GraphPathLabel{}, "image");
+    measurement->setMeasurementResult(MixedValue(image));
+    (*pm->shotResult->measurements)[makeDeviceID()].push_back(measurement);
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, pm);
+    manager.setPostProcessingWorkers(2);
+    manager.addPostProcessingTarget("image", [&](const auto& result, const auto&) {
+        auto copy = result->measurements->at(makeDeviceID()).at(0)->data().getImage();
+        std::shared_ptr<STI::Utils::BinaryData> data;
+        char* bytes = nullptr;
+        if (!copy || copy == image || !copy->getData(data) || data == pixels ||
+            !data->getBytes(bytes) || *bytes != 42) throw std::runtime_error("invalid image copy");
+        *bytes = 1;
+        return MetaData();
+    });
+    for (int i = 0; i < 2; ++i) REQUIRE(manager.requestPostProcessing("image", {}, {}, {}));
+    REQUIRE(recorder->waitFor(2, 3s));
+    manager.stop();
+    std::lock_guard guard(recorder->mutex);
+    for (const auto& message : recorder->received) CHECK(message->status == PostProcessingStatus::Success);
+}
+
+TEST_CASE("Shot workers preserve typed measurements and nested image metadata", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using STI::Utils::BinaryData;
+    using STI::Utils::Image;
+
+    bool nested = false;
+    SECTION("Typed image and standalone binary") {}
+    SECTION("Nested reference image and binary metadata") { nested = true; }
+
+    for (int workers : {1, 4}) {
+        CAPTURE(workers);
+        auto pm = makeStubPersistence();
+        auto pixels = std::make_shared<BinaryData>();
+        pixels->allocate<unsigned short>(1)[0] = 1000;
+        auto image = std::make_shared<Image>();
+        image->setImageData(pixels);
+        auto binary = std::make_shared<BinaryData>();
+        binary->allocate<float>(1)[0] = 2.5f;
+        if (nested) {
+            nested = true;
+            auto reference = std::make_shared<Image>();
+            reference->setImageData(pixels);
+            image->setMetaData("reference", MixedValue(reference));
+            reference->setMetaData("gain", MixedValue(binary));
+        }
+        auto add = [&](const MixedValue& data) {
+            auto measurement = std::make_shared<STI::Engine::Measurement>(1.0, 0, makeDeviceID(),
+                STI::Utils::GraphPathLabel{}, "typed");
+            measurement->setMeasurementResult(data);
+            (*pm->shotResult->measurements)[makeDeviceID()].push_back(measurement);
+        };
+        add(MixedValue(image));
+        add(MixedValue(binary));
+
+        auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+        auto recorder = attachRecorder(dispatcher, makeDeviceID());
+        std::mutex mutex;
+        std::vector<std::shared_ptr<ShotResult>> shots;
+        LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, pm);
+        manager.setPostProcessingWorkers(workers);
+        manager.addPostProcessingTarget("read", [&](const auto& shot, const auto&) {
+            std::lock_guard guard(mutex);
+            shots.push_back(shot);
+            return MetaData();
+        });
+        for (int i = 0; i < 2; ++i) REQUIRE(manager.requestPostProcessing("read", {}, {}, {}));
+        REQUIRE(recorder->waitFor(2, 3s));
+        manager.stop();
+        REQUIRE(shots.size() == 2);
+
+        // Mutate only after joining so even an accidental alias fails without a data race.
+        shots.push_back(pm->shotResult);
+        for (const auto& shot : shots) {
+            const auto& values = shot->measurements->at(makeDeviceID());
+            auto sample = values.at(0)->data().getImage();
+            REQUIRE(sample);
+            auto gain = values.at(1)->data().getBinary();
+            if (nested) {
+                sample = sample->metaData.getMetaData("reference").getImage();
+                REQUIRE(sample);
+                gain = sample->metaData.getMetaData("gain").getBinary();
+            }
+            std::shared_ptr<BinaryData> data;
+            REQUIRE(sample->getData(data));
+            unsigned short* pixel = nullptr;
+            float* factor = nullptr;
+            REQUIRE(data->get(pixel));
+            REQUIRE(gain);
+            REQUIRE(gain->get(factor));
+            CHECK(*pixel == 1000);
+            CHECK(*factor == 2.5f);
+            if (workers == 4 && shot == shots.front()) {
+                *pixel = 0;
+                *factor = 0;
+            }
+        }
+    }
+}
+
+TEST_CASE("Shot workers can read the same measurement attachment concurrently", "[postprocessing][localdevice]")
+{
+    using namespace std::chrono_literals;
+    using namespace STI::Engine;
+    using namespace STI::Utils;
+
+    auto pm = makeStubPersistence();
+    RawEvent event(RawEventTarget(makeDeviceID(), 0), 1., MixedValue(), 0, RawEventType::Measurement);
+    event.attachFileServer(std::make_shared<VirtualFileServer>());
+    auto measurement = std::make_shared<Measurement>(event);
+    FileID id;
+    id.origin = id.persistenceLocation = makeDeviceID().getID();
+    id.filename = "input.raw";
+    auto file = std::make_shared<VirtualFileHolder>(id.origin, id);
+    REQUIRE(file->openFile());
+    REQUIRE(file->write("hello", 5));
+    file->closeFile();
+    REQUIRE(measurement->attachFile(file));
+    measurement->setMeasurementResult(MixedValue(file->getID()));
+    (*pm->shotResult->measurements)[makeDeviceID()].push_back(measurement);
+
+    // Playback reset must still discard the previous run's result and server.
+    Measurement reset(*measurement);
+    std::shared_ptr<VirtualFileServer> server;
+    CHECK_FALSE(reset.dataReady());
+    CHECK_FALSE(reset.getFileServer(server));
+
+    for (int workers : {1, 4}) {
+        CAPTURE(workers);
+        auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+        auto recorder = attachRecorder(dispatcher, makeDeviceID());
+        std::mutex mutex;
+        std::condition_variable ready;
+        int arrived = 0;
+        LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, pm);
+        manager.setPostProcessingWorkers(workers);
+        manager.addPostProcessingTarget("read", [&](const auto& shot, const MetaData&) {
+            auto input = shot->measurements->at(makeDeviceID()).at(0);
+            auto dest = std::make_shared<VirtualFileHolder>(id.origin, FileID{});
+            std::shared_ptr<VirtualFileServer> source;
+            if (!input->getFileServer(source)) throw std::runtime_error("missing file server");
+            {
+                std::unique_lock lock(mutex);
+                ++arrived;
+                ready.notify_all();
+                if (!ready.wait_for(lock, 3s, [&] { return arrived == workers; }))
+                    throw std::runtime_error("readers did not overlap");
+            }
+            if (!source->transferFile(input->data().getFileID(), dest, FileTransferType::Binary)
+                    || dest->getBytes() != "hello")
+                throw std::runtime_error("unreadable attachment");
+            return MetaData();
+        });
+        for (int i = 0; i < workers; ++i)
+            REQUIRE(manager.requestPostProcessing("read", {}, {}, {}));
+        REQUIRE(recorder->waitFor(workers, 5s));
+        manager.stop();
+        for (const auto& message : recorder->received) {
+            INFO(message->errorMessage);
+            CHECK(message->status == PostProcessingStatus::Success);
+        }
+    }
+}
+
+TEST_CASE("Isolated cleanup keeps distinct deadlines alongside the ordinary watchdog",
+          "[postprocessing][localdevice][isolated]")
+{
+    using namespace std::chrono_literals;
+    using Admission = STI::Engine::PostProcessAdmission;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto dispatcher = std::make_shared<LocalDeviceMessageDispatcher>();
+    auto recorder = attachRecorder(dispatcher, makeDeviceID());
+    LocalPostProcessingManager manager(makeDeviceID(), dispatcher, nullptr, makeStubPersistence());
+    manager.setPostProcessingWorkers(4);
+    manager.configure(4, 5000, 250);
+    auto shot = makeShotResult();
+    STI::Engine::PostProcessIdentity identity;
+    identity.localShot = shot;
+    for (std::string reason : {"startup_timeout", "execution_timeout"}) {
+        auto entered = std::make_shared<std::promise<void>>();
+        auto ready = entered->get_future();
+        manager.addTypedTarget(reason, [&, reason, entered]
+            (const auto&, const auto&, const auto*) {
+                manager.recordIsolatedTimeout(manager.state().run, reason);
+                entered->set_value();
+                gate.wait_for(8s);
+                return MetaData{};
+            }, "", true);
+        identity.requestId = reason;
+        REQUIRE(manager.admit(reason, shot->sid, {}, {}, identity) == Admission::Accepted);
+        REQUIRE(ready.wait_for(3s) == std::future_status::ready);
+    }
+    manager.addPostProcessingTarget("slow", [&](const auto&, const auto&) {
+        gate.wait_for(8s);
+        return MetaData{};
+    });
+    manager.addPostProcessingTarget("fast", [](const auto&, const auto&) { return MetaData{}; });
+    REQUIRE(manager.admit("slow", shot->sid, {}, {}, {"slow"}) == Admission::Accepted);
+    REQUIRE(recorder->waitFor(1, 3s));
+    REQUIRE(manager.outcome(shot->sid, "slow"));
+    CHECK(manager.outcome(shot->sid, "slow")->errorMessage == "post-processing fit timeout");
+    const auto state = manager.state();
+    REQUIRE(state.activeRuns.size() == 3);
+    for (const auto& run : state.activeRuns) {
+        CHECK(run.cancellationRequested);
+        CHECK(run.stalled == (run.phase == "fit"));
+        CHECK_FALSE(manager.cancel(run.run));
+    }
+    REQUIRE(manager.admit("fast", shot->sid, {}, {}, {"fast"}) == Admission::Accepted);
+    REQUIRE(recorder->waitFor(2, 3s));
+    REQUIRE(manager.outcome(shot->sid, "fast"));
+    CHECK(manager.outcome(shot->sid, "fast")->status == PostProcessingStatus::Success);
+    release.set_value();
+    REQUIRE(recorder->waitFor(4, 3s));
+    manager.stop();
+    for (auto reason : {"startup_timeout", "execution_timeout"}) {
+        REQUIRE(manager.outcome(shot->sid, reason));
+        CHECK(manager.outcome(shot->sid, reason)->errorMessage == reason);
+    }
 }

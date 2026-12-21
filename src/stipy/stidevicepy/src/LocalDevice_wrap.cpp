@@ -1,3 +1,5 @@
+#include "LocalPostProcessingManager.h"
+#include <sti/engine/Measurement.h>
 #include "SequenceAnalysisPy.h"
 #include <sti/engine/SequenceResult.h>
 #include <sti/LocalDevice.h>
@@ -68,6 +70,55 @@ STI::Utils::MixedValue sequenceResultValue(py::handle item, const std::string& p
     throw std::invalid_argument("Unsupported sequence result value at " + path);
 }
 
+// A stream may call back into a partner. Only copy resident data here.
+py::bytes localBytes(const std::shared_ptr<STI::Utils::BinaryData>& data)
+{
+    char* bytes = nullptr;
+    if (!data || !data->hasLocalData() || !data->getBytes(bytes))
+        throw std::invalid_argument("Isolated analysis requires resident binary data");
+    return py::bytes(bytes, data->bytes());
+}
+
+py::object isolatedValue(const STI::Utils::MixedValue& value)
+{
+    switch (value.getType()) {
+    case MixedValueType::Vector: {
+        py::list items;
+        for (const auto& item : value.getVector()) items.append(isolatedValue(item));
+        return items;
+    }
+    case MixedValueType::Binary:
+        return localBytes(value.getBinary());
+    case MixedValueType::Image: {
+        auto image = value.getImage();
+        std::shared_ptr<STI::Utils::BinaryData> pixels;
+        if (!image || !image->getData(pixels))
+            throw std::invalid_argument("Isolated analysis requires resident image pixels");
+        return py::dict(py::arg("width") = image->getWidth(), py::arg("height") = image->getHeight(),
+                        py::arg("pixels") = localBytes(pixels));
+    }
+    case MixedValueType::File:
+        throw std::invalid_argument("Isolated analysis cannot transfer file handles");
+    default:
+        return STI::Python::collectedValue(value);
+    }
+}
+
+py::dict isolatedShot(const STI::Engine::ShotResult& shot)
+{
+    py::list values;
+    if (shot.measurements) {
+        for (const auto& [device, measurements] : *shot.measurements) {
+            for (const auto& m : measurements) {
+                if (!m || !m->dataReady()) throw std::invalid_argument("Missing measurement");
+                values.append(py::dict(py::arg("device") = device.getID(), py::arg("channel") = m->channel(),
+                                       py::arg("time") = m->time(), py::arg("data") = isolatedValue(m->data())));
+            }
+        }
+    }
+    return py::dict(py::arg("sid") = shot.sid.print(), py::arg("measurements") = values);
+}
+
 std::shared_ptr<STI::Device::PostProcessingControl> processing(LocalDevicePy& local)
 {
     std::shared_ptr<STI::Device::PostProcessingManager> manager;
@@ -85,19 +136,23 @@ void init_LocalDevice(py::module& m)
         .def_readonly("seqid", &Pending::seqid)
         .def_readonly("requestId", &Pending::requestId)
         .def_readonly("pending", &Pending::pending);
+    using Run = STI::Device::PostProcessingRun;
+    py::class_<Run>(m, "PostProcessingRun")
+        .def_readonly("phase", &Run::phase)
+        .def_readonly("run", &Run::run)
+        .def_readonly("elapsedMs", &Run::elapsedMs)
+        .def_readonly("stalled", &Run::stalled)
+        .def_readonly("cancellationRequested", &Run::cancellationRequested);
     using State = STI::Device::PostProcessingState;
-    py::class_<State>(m, "PostProcessingState")
+    py::class_<State, Run>(m, "PostProcessingState")
         .def_readonly("capacity", &State::capacity)
         .def_readonly("fetchTimeoutMs", &State::fetchTimeoutMs)
         .def_readonly("fitTimeoutMs", &State::fitTimeoutMs)
         .def_readonly("queueDepth", &State::queueDepth)
         .def_readonly("outstandingRoutes", &State::outstandingRoutes)
         .def_readonly("records", &State::records)
-        .def_readonly("phase", &State::phase)
-        .def_readonly("run", &State::run)
-        .def_readonly("elapsedMs", &State::elapsedMs)
-        .def_readonly("stalled", &State::stalled)
-        .def_readonly("cancellationRequested", &State::cancellationRequested)
+        .def_readonly("workers", &State::workers)
+        .def_readonly("activeRuns", &State::activeRuns)
         .def_readonly("stopped", &State::stopped);
 
 
@@ -173,6 +228,16 @@ void init_LocalDevice(py::module& m)
         .def("__addTask_Base", py::overload_cast<const std::shared_ptr<Task>&>(&LocalDevicePy::addTask), py::arg("task"))
         // .def("addTask", py::overload_cast<const std::shared_ptr<TaskPy>&>(&LocalDevicePy::addTask), py::arg("task"))
         .def("__addTask", py::overload_cast<const std::shared_ptr<STI::Python::TaskPy>&, const pybind11::object&>(&LocalDevicePy::addTask), py::arg("task"), py::arg("object"))
+        .def("setPostProcessingWorkers", [](LocalDevicePy& self, py::object n) {
+            if (!PyLong_Check(n.ptr()) || PyBool_Check(n.ptr()))
+                throw py::type_error("Expected an integer worker count");
+            try {
+                processing(self)->setPostProcessingWorkers(n.cast<int>());
+            }
+            catch (const py::cast_error&) {
+                throw py::value_error("Worker count out of range");
+            }
+        }, py::arg("n"))
         .def("configurePostProcessing", [](LocalDevicePy& self, std::size_t capacity, unsigned fetch, unsigned fit) {
             processing(self)->configure(capacity, fetch, fit);
         }, py::arg("capacity"), py::arg("fetchTimeoutMs"), py::arg("fitTimeoutMs"))
@@ -225,6 +290,56 @@ void init_LocalDevice(py::module& m)
             }, description, std::move(progress));
         }, py::arg("name"), py::arg("function"), py::arg("description") = "",
            py::kw_only(), py::arg("onEntry") = py::none())
+        .def("addIsolatedPostProcessingTarget", [](LocalDevicePy& self, const std::string& name,
+                const std::string& entry, const std::string& description, unsigned execution,
+                unsigned startup, unsigned grace) {
+            std::shared_ptr<STI::Device::PostProcessingManager> manager;
+            self.getDevice()->getPostProcessingManager(manager);
+            auto local = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(manager);
+            if (!local) throw std::runtime_error("Local post-processing unavailable");
+            auto module = py::module_::import("stipy.stidevicepy.python.isolated");
+            module.attr("validate")(entry, execution, startup, grace);
+            module.attr("register_device")(py::cast(&self, py::return_value_policy::reference));
+            return local->addTypedTarget(name, [entry, execution, startup, grace, weak = std::weak_ptr(local)](
+                    const std::shared_ptr<STI::Engine::ShotResult>& shot, const STI::Utils::MetaData& options,
+                    const STI::Engine::AnalysisValue::Map* typed) {
+                py::gil_scoped_acquire gil;
+                try {
+                    py::dict args;
+                    for (const auto& key : options.keys())
+                        if (!typed || typed->find(key) == typed->end()) args[py::str(key)] = isolatedValue(options.getMetaData(key));
+                    if (typed)
+                        for (const auto& [key, value] : *typed) args[py::str(key)] = STI::Python::pythonValue(value);
+                    auto canceled = py::cpp_function([weak] {
+                        auto manager = weak.lock();
+                        return !manager || manager->state().cancellationRequested;
+                    });
+                    auto manager = weak.lock();
+                    if (!manager) throw std::runtime_error("Local post-processing unavailable");
+                    auto timeout = py::cpp_function([weak, run = manager->state().run](const std::string& reason) {
+                        if (auto owner = weak.lock()) owner->recordIsolatedTimeout(run, reason);
+                    });
+                    auto supervisor = py::module_::import("stipy.stidevicepy.python.isolated");
+                    auto result = supervisor.attr("run")(entry, isolatedShot(*shot), args, execution, startup,
+                                                         grace, canceled, timeout).cast<py::dict>();
+                    STI::Utils::MetaData data;
+                    for (auto [key, value] : result) {
+                        auto name = key.cast<std::string>();
+                        data.addMetaData(name, sequenceResultValue(value, name));
+                    }
+                    return data;
+                } catch (py::error_already_set& error) {
+                    throw std::runtime_error(py::str(error.value()).cast<std::string>());
+                }
+            }, description, true);
+        }, py::arg("name"), py::arg("entry"), py::arg("description") = "", py::kw_only(),
+           py::arg("executionTimeoutMs"), py::arg("startupTimeoutMs") = 10000, py::arg("graceMs") = 100)
+        .def("stopPostProcessing", [](LocalDevicePy& self) {
+            std::shared_ptr<STI::Device::PostProcessingManager> manager;
+            self.getDevice()->getPostProcessingManager(manager);
+            py::gil_scoped_release release;
+            if (manager) manager->stop();
+        })
         .def("addPostProcessingTarget", &LocalDevicePy::addPostProcessingTarget,
                 py::arg("name"), py::arg("function"), py::arg("description") = "")
         .def("addMetadata",

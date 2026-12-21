@@ -116,6 +116,8 @@ void DeviceMessageReceiver::refreshListenerGroups(const DeviceID& sourceDeviceID
 	refreshListenerGroup(sourceDeviceID, collectionUpdateListeners, handler);
 	refreshListenerGroup(sourceDeviceID, engineStateListeners, handler);
 	refreshListenerGroup(sourceDeviceID, engineJobUpdateListeners, handler);
+	refreshListenerGroup(sourceDeviceID, analysisPreviewListeners, handler);
+	refreshListenerGroup(sourceDeviceID, sequenceAnalysisUpdateListeners, handler);
 	refreshListenerGroup(sourceDeviceID, sequencePostProcessingCompleteListeners, handler);
 	refreshListenerGroup(sourceDeviceID, postProcessingCompleteListeners, handler);
 }
@@ -133,6 +135,8 @@ void DeviceMessageReceiver::clearAllListenerGroups()
 	clearListenerGroups(collectionUpdateListeners);
 	clearListenerGroups(engineStateListeners);
 	clearListenerGroups(engineJobUpdateListeners);
+	clearListenerGroups(analysisPreviewListeners);
+	clearListenerGroups(sequenceAnalysisUpdateListeners);
 	clearListenerGroups(sequencePostProcessingCompleteListeners);
 	clearListenerGroups(postProcessingCompleteListeners);
 }
@@ -174,6 +178,12 @@ void DeviceMessageReceiver::removeListener(const DeviceID& sourceDeviceID, const
 		break;
 	case DeviceMessageType::EngineJobUpdate:
 		success = removeListener(sourceDeviceID, listenerID, engineJobUpdateListeners);
+		break;
+	case DeviceMessageType::AnalysisPreview:
+		success = removeListener(sourceDeviceID, listenerID, analysisPreviewListeners);
+		break;
+	case DeviceMessageType::SequenceAnalysisUpdate:
+		success = removeListener(sourceDeviceID, listenerID, sequenceAnalysisUpdateListeners);
 		break;
 	case DeviceMessageType::SequencePostProcessingComplete:
 		success = removeListener(sourceDeviceID, listenerID, sequencePostProcessingCompleteListeners);

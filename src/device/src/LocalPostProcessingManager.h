@@ -11,6 +11,7 @@
 #include <sti/utils/MetaData.h>
 #include <sti/utils/EventQueue.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -48,10 +49,11 @@ struct PostProcessWorkItem
     STI::Engine::PostProcessIdentity identity;
     std::shared_ptr<const Engine::AnalysisValue::Map> typedOptions;
     bool partnerFetch = false;
+    std::shared_ptr<Engine::ShotResult> localShot;
 };
 
 
-// One serial fetch/fit worker per device. Admission, dequeue and watchdog
+// One bounded fetch/callback pool per device. Admission, dequeue and watchdog
 // transitions share registryMutex. Forwarding has its own EventQueue.
 class LocalPostProcessingManager : public STI::Device::SequencePeer, public STI::Device::PostProcessingManager, public PostProcessingControl
 {
@@ -65,6 +67,9 @@ public:
 
     ~LocalPostProcessingManager() override;
 
+    Engine::AnalysisCursor analysisCursor() const override { return {issuer, admission.load()}; }
+    Engine::AnalysisCursor nextAdmission() { return {issuer, ++admission}; }
+
     //Register a named target and its callback, returning a chainable builder for
     //declaring the target's supported options. Local-only (not part of the abstract
     //PostProcessingManager interface): a callback cannot be registered remotely.
@@ -76,8 +81,9 @@ public:
     using TypedFunction = std::function<Utils::MetaData(
         const std::shared_ptr<Engine::ShotResult>&, const Utils::MetaData&,
         const Engine::AnalysisValue::Map*)>;
+    bool isIsolatedTarget(const std::string& name) const;
     PostProcessingTargetBuilder addTypedTarget(const std::string& name,
-        TypedFunction function, const std::string& description);
+        TypedFunction function, const std::string& description, bool isolated = false);
 
     std::vector<PostProcessingTargetInfo> getPostProcessingTargets() const override;
 
@@ -92,7 +98,7 @@ public:
         const Engine::ShotID&, const DeviceID&, Engine::PostProcessRequest);
     void enqueueSequence(const std::shared_ptr<const STI::Engine::SequenceResult>& snapshot,
                          const DeviceID& owner, const STI::Engine::SequenceInvocation& invocation,
-                         std::shared_ptr<Device> partner = {});
+                         std::shared_ptr<Device> partner = {}, bool relay = true);
     std::shared_ptr<const SequencePostProcessingCompleteMessage> sequenceOutcome(
         const STI::Engine::SequenceID& id, const std::string& requestId) const;
 
@@ -120,11 +126,13 @@ public:
     std::shared_ptr<const PostProcessingCompleteMessage> outcome(
         const STI::Engine::ShotID& shotID, const std::string& requestId) const;
 
+    void setPostProcessingWorkers(int n) override;
     void configure(std::size_t capacity, unsigned fetchTimeoutMs, unsigned fitTimeoutMs) override;
     PostProcessingState state() const override;
     std::vector<PendingCollection> pendingCollections() const override;
     bool cancelCollection(const Engine::SequenceID& id, const std::string& requestId) override;
     bool cancel(std::uint64_t run) override;
+    void recordIsolatedTimeout(std::uint64_t run, const std::string& reason);
     bool supportsSequences() const override;
     Engine::PostProcessAdmission admitCollected(const Engine::ShotID&, const STI::Device::DeviceID&,
                                                 Engine::PostProcessRequest, STI::Device::CollectionAdmission* route = nullptr) override;
@@ -143,20 +151,29 @@ private:
     void deliverRoute(PostProcessWorkItem& item, const Delivery& deliver, bool generated, bool active);
 
     using Clock = std::chrono::steady_clock;
-    void work();
+    struct Slot {
+        std::thread worker;
+        std::thread::id threadId;
+        std::shared_ptr<PostProcessWorkItem> active;
+        PostProcessingRun state;
+        Clock::time_point started, deadline;
+        std::string isolatedTimeout;
+        bool reportingStall = false;
+    };
+    void work(Slot& slot);
     void watch();
-    void beginPhase(const char* phase, unsigned timeoutMs);
-    bool finishPhase(std::unique_lock<std::mutex>& lock);
-    STI::Utils::MetaData execute(const PostProcessWorkItem& item);
+    void beginPhase(Slot& slot, const char* phase, unsigned timeoutMs);
+    bool finishPhase(Slot& slot, std::unique_lock<std::mutex>& lock);
+    STI::Utils::MetaData execute(Slot& slot, const PostProcessWorkItem& item);
 
     std::condition_variable changed;
-    std::thread worker, watchdog;
+    std::thread watchdog;
+    std::vector<Slot> slots;
+    std::size_t launched = 0;
+    std::size_t stalled = 0;
+    std::mutex fetchMutex;
     std::deque<PostProcessWorkItem> pending;
-    std::shared_ptr<PostProcessWorkItem> active;
     PostProcessingState current;
-    Clock::time_point started, deadline;
-    bool canceled = false;
-    bool reportingStall = false;
     std::size_t outstandingRoutes = 0;
 
     //One registered target: its callback plus the discovery info (name, description,
@@ -165,10 +182,10 @@ private:
     struct TargetEntry
     {
         std::shared_ptr<const TypedFunction> function;
+        bool isolated = false;
         PostProcessingTargetInfo info;
     };
 
-    std::shared_ptr<const TypedFunction> getTarget(const std::string& name) const;
 
     //Resolve the owning device's PersistenceManager (self, or a partner reference
     //in the collection). Returns false if the owner is unreachable.
@@ -178,7 +195,7 @@ private:
     void dispatchComplete(const PostProcessWorkItem& item,
                           PostProcessingStatus status,
                           const STI::Utils::MetaData& results,
-                          const std::string& errorMessage);
+                          const std::string& errorMessage, bool running = false);
 
     STI::Device::DeviceID deviceID;
     std::shared_ptr<DeviceMessageDispatcher> dispatcher;
@@ -189,6 +206,7 @@ private:
     mutable std::mutex registryMutex;
     std::map<std::string, TargetEntry> targets;
     bool stopped = false;
+    std::atomic<std::uint64_t> admission{0};
     const std::string issuer;
     std::uint64_t nextNumber = 0;
     bool prepare(PostProcessWorkItem& item, bool route, Engine::PostProcessRequest* request,
@@ -308,6 +326,7 @@ private:
         Clock::time_point cutoff;
         std::shared_ptr<SequencePostProcessingCompleteMessage> message;
         RoutingQueue& queue;
+        std::function<void()> publishPending;
         Route finish;
     };
     std::map<FinalKey, Wait> waiting;

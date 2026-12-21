@@ -16,6 +16,8 @@ TNetwork::TAnalysisValue toWire(const Engine::AnalysisValue& value);
 Engine::AnalysisValue fromWire(const TNetwork::TAnalysisValue& value);
 TNetwork::TAnalysisRequest toWire(const Engine::SequenceInvocation& request);
 Engine::SequenceInvocation fromWire(const TNetwork::TAnalysisRequest& request);
+TNetwork::TSequenceDeclarations toWire(const std::vector<Engine::SequenceAnalysis>& declarations);
+std::vector<Engine::SequenceAnalysis> fromWire(const TNetwork::TSequenceDeclarations& declarations);
 TNetwork::TProgressV3 toWire(const Engine::SequenceProgress& event);
 Engine::SequenceProgress fromWire(const TNetwork::TProgressV3& event);
 TNetwork::TFinalV3 toWire(const std::shared_ptr<Engine::SequenceResult>& snapshot);

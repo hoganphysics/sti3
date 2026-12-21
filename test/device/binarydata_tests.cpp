@@ -230,3 +230,22 @@ TEST_CASE("BinaryData splits typed buffers into byte chunks")
     REQUIRE(merged.getBytes(mergedBytes));
     CHECK(std::string(mergedBytes, merged.bytes()) == std::string(sourceBytes, data.bytes()));
 }
+
+TEST_CASE("BinaryData clone preserves stream dimensions and owns independent bytes", "[binarydata]")
+{
+    const std::string payload = "abcdefgh";
+    auto stream = std::make_shared<PayloadStream>(payload);
+    BinaryData source;
+    source.attachStream(stream, 2, 4);
+
+    auto copy = source.clone();
+    CHECK(copy->length() == 2);
+    CHECK(copy->wordsize() == 4);
+    char* bytes = nullptr;
+    REQUIRE(copy->get(bytes));
+    CHECK(std::string(bytes, copy->bytes()) == payload);
+    bytes[0] = 'x';
+    REQUIRE(source.get(bytes));
+    CHECK(std::string(bytes, source.bytes()) == payload);
+    CHECK(stream->transferCount == 1);
+}

@@ -90,6 +90,12 @@ std::string DeviceMessage::typeToString(const DeviceMessageType& type)
 	case DeviceMessageType::EngineParser:
 		name = "EngineParser";
 		break;
+    case DeviceMessageType::AnalysisPreview:
+        name = "AnalysisPreview";
+        break;
+    case DeviceMessageType::SequenceAnalysisUpdate:
+        name = "SequenceAnalysisUpdate";
+        break;
     case DeviceMessageType::SequencePostProcessingComplete:
         name = "SequencePostProcessingComplete";
         break;

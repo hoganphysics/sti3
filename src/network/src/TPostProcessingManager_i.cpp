@@ -91,9 +91,30 @@ static Device::SequencePeer& peer(const std::shared_ptr<Device::PostProcessingMa
     return *p;
 }
 
+TAnalysisCursor* TPostProcessingManager_i::analysisCursor()
+{
+    if (!postProcessingManager) throw CORBA::OBJECT_NOT_EXIST();
+    auto cursor = postProcessingManager->analysisCursor();
+    TAnalysisCursor_var result = new TAnalysisCursor{};
+    result->incarnation = cursor.incarnation.c_str();
+    result->runOrder = cursor.order;
+    return result._retn();
+}
+
+TPostProcessAdmission TPostProcessingManager_i::admitShotV5(const char* name, const TShotID& sid,
+    const TDeviceID& owner, const TMixedValue& options, const TPostProcessIdentity& identity,
+    const TAnalysisRoute& preview)
+{
+    if (!postProcessingManager) return PostUnreachable;
+    auto id = fromWire(identity);
+    id.preview = fromWire(preview);
+    return toWire(postProcessingManager->admit(name, convert<TShotID, ShotID>(sid),
+        convert<TDeviceID, DeviceID>(owner), MetaData(convert<TMixedValue, MixedValue>(options)), id));
+}
+
 CORBA::UShort TPostProcessingManager_i::sequenceVersion()
 {
-    return peer(postProcessingManager).supportsSequences() ? 3 : 0;
+    return peer(postProcessingManager).supportsSequences() ? 5 : 0;
 }
 
 void TPostProcessingManager_i::sequenceTargetsV3(TPostProcessingTargetInfoSeq_out targets)
@@ -116,10 +137,18 @@ TAdmissionV3* TPostProcessingManager_i::admitV3(const char* name, const TShotID&
     const TDeviceID& owner, const TMixedValue& options, const TPostProcessIdentity& identity,
     const TAnalysisValue& typed, CORBA::Boolean route, CORBA::Boolean freshRoute)
 {
+    return admitCollectedV5(name, sid, owner, options, identity, typed, route, freshRoute, toWire(Engine::AnalysisRoute{}));
+}
+
+TAdmissionV3* TPostProcessingManager_i::admitCollectedV5(const char* name, const TShotID& sid,
+    const TDeviceID& owner, const TMixedValue& options, const TPostProcessIdentity& identity,
+    const TAnalysisValue& typed, CORBA::Boolean route, CORBA::Boolean freshRoute, const TAnalysisRoute& preview)
+{
     auto data = convert<TMixedValue, MixedValue>(options);
     Network::decodeSequenceValue(options, data);
     Engine::PostProcessRequest request(Engine::PostProcessTarget("", name), MetaData(data));
     request.identity = fromWire(identity);
+    request.identity.preview = fromWire(preview);
     request.identity.freshRoute = freshRoute;
     if (typed.kind)
         request.typedOptions = std::make_shared<const Engine::AnalysisValue::Map>(
@@ -167,6 +196,13 @@ void TPostProcessingManager_i::finalV3(const TFinalV3& view, const TDeviceID& ow
 CORBA::Boolean TPostProcessingManager_i::replyV3(const TSequenceID& seqid, const char* id, const TDeviceID& owner,
                                                  TMixedValue_out results, CORBA::String_out error)
 {
+    TDeviceID_var ignored;
+    return replyV5(seqid, id, owner, results, error, ignored.out());
+}
+
+CORBA::Boolean TPostProcessingManager_i::replyV5(const TSequenceID& seqid, const char* id, const TDeviceID& owner,
+    TMixedValue_out results, CORBA::String_out error, TDeviceID_out executor)
+{
     auto reply = peer(postProcessingManager).reply(convert<TSequenceID, Engine::SequenceID>(seqid), id, convert<TDeviceID, DeviceID>(owner));
     TMixedValue_var wire = new TMixedValue{};
     if (reply) {
@@ -175,6 +211,7 @@ CORBA::Boolean TPostProcessingManager_i::replyV3(const TSequenceID& seqid, const
         STI::Network::encodeSequenceStrings(data, wire.inout());
     }
     else wire->empty();
+    executor = new TDeviceID(convert<DeviceID, TDeviceID>(reply ? reply->executor : DeviceID{}));
     results = wire._retn();
     error = CORBA::string_dup(reply ? sequenceText(reply->error) : "");
     return bool(reply);

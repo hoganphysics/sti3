@@ -16,6 +16,14 @@ def main():
     analysis.addPartner(owner.getID())
     analysis.addPostProcessingTarget("mean", image_mean)
     analysis.addPostProcessingSequenceTarget("summary", summarize)
+    # Identical names on the owner must never receive the partner's previews.
+    owner.addPostProcessingTarget("mean", image_mean)
+    owner.addPostProcessingSequenceTarget("summary", summarize)
+    previews = Queue()
+    analysis.getMessageReceiver().addListener(
+        sti.DeviceMessageType.AnalysisPreview, analysis.getID(), "preview", previews.put
+    )
+    incarnation, floor = owner.getAnalysisCursor()
     hub = sti.LocalDeviceHub(sti.HubID("simulation", "localhost", 0))
     assert hub.addDevice(owner)
     assert hub.addDevice(analysis)
@@ -51,6 +59,23 @@ def main():
     assert message.seqid == run.seqid
     assert message.status == sti.PostProcessingStatus.Success, message.errorMessage
     assert message.results == {"pairs": [[3, 7]] * 3}, message.results
+    shots = {}
+    final = None
+    while len(shots) < 3 or final is None or any(len(keys) < 2 for keys in shots.values()):
+        preview = previews.get(timeout=5)
+        assert not preview.diagnostic, preview.diagnostic
+        assert preview.incarnation == incarnation and preview.order > floor
+        assert preview.state.owner == owner.getID()
+        assert preview.targetDevice == analysis.getID()
+        assert preview.targetDevice.getTargetServerID() == owner.getID().getID()
+        if preview.shot is not None:
+            assert preview.shot.parseID.sequenceEntryID.seqID == run.seqid
+            shots.setdefault(preview.order, set()).add(preview.key)
+        elif preview.state.analysis == "success":
+            final = preview
+    assert all(keys == {"upper", "lower"} for keys in shots.values())
+    assert final.order < min(shots) and final.state.results == message.results
+    print("Partner", final.targetDevice.getID(), "sequence order", final.order, "shots", sorted(shots))
     print(message.results)
     hub.disconnect()
 

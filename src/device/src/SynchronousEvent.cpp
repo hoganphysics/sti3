@@ -13,6 +13,22 @@ using STI::Engine::PlayingMessageType;
 using STI::Engine::EnginePlayingMessage;
 
 
+namespace {
+
+// The caller of playEvent already owns evtMutex. Track that ownership only
+// on this thread, including outer events if a callback plays another event.
+struct ActivePlay {
+	explicit ActivePlay(SynchronousEvent* event) : event(event), previous(current) { current = this; }
+	~ActivePlay() { current = previous; }
+
+	SynchronousEvent* event;
+	ActivePlay* previous;
+	bool stopRequested = false;
+	static inline thread_local ActivePlay* current = nullptr;
+};
+
+} // namespace
+
 SynchronousEvent::SynchronousEvent(double time) : _time(time)
 {
 	loaded = false;
@@ -82,7 +98,14 @@ void SynchronousEvent::play()
 	if (played || stopped || paused)
 		return;
 
-	playEvent();	//pure virtual
+	ActivePlay active(this);
+	playEvent();
+
+	// Finish a same-thread stop before releasing the measurement waiter.
+	if (active.stopRequested) {
+		stopEvent();
+		stopped = true;
+	}
 
 	played = true;
 	condition.notify_all();		//wake collectData()
@@ -98,6 +121,13 @@ void SynchronousEvent::collectData()
 
 void SynchronousEvent::stop()
 {
+	for (auto* active = ActivePlay::current; active; active = active->previous) {
+		if (active->event == this) {
+			active->stopRequested = true;
+			return;
+		}
+	}
+
 	std::unique_lock<std::mutex> writeLock(evtMutex);
 	
 	stopEvent();

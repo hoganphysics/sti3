@@ -36,3 +36,69 @@ def test_local_postprocessing_limits(stipy_modules):
     assert not device.cancelPostProcessing(state.run)
     with pytest.raises(ValueError):
         device.configurePostProcessing(1, 100, 0)
+
+
+def test_worker_configuration(stipy_modules):
+    import pytest
+
+    _, native = stipy_modules
+    device = native.LocalDevice("Analysis", "localhost", 0, "root")
+    assert device.postProcessingState().workers == 1
+    for bad in [True, False, 2.5, "4", None]:
+        with pytest.raises(TypeError):
+            device.setPostProcessingWorkers(bad)
+    for bad in [-1, 0, 65, 2**100]:
+        with pytest.raises(ValueError):
+            device.setPostProcessingWorkers(bad)
+    device.setPostProcessingWorkers(n=4)
+    assert device.postProcessingState().workers == 4
+    assert device.postProcessingState().activeRuns == []
+    device.addPostProcessingSequenceTarget("summary", lambda *args: {})
+    with pytest.raises(RuntimeError):
+        device.setPostProcessingWorkers(2)
+
+
+def test_same_shot_worker_overlap(stipy_modules, tmp_path, monkeypatch):
+    import runpy
+    from pathlib import Path
+    from queue import Queue
+    from threading import Barrier
+    from weakref import ref
+
+    monkeypatch.chdir(tmp_path)
+    sti, _ = stipy_modules
+    example = Path(__file__).resolve().parents[3] / "examples/python/postProcess/sequence.py"
+    simulation = runpy.run_path(str(example))
+    wait_for = simulation["wait_for"]
+    device = simulation["Simulation"]("Analysis", "localhost", 0, "root")
+    device.setPostProcessingWorkers(4)
+    channel = sti.RawEventTarget(device.getID(), 0)
+    device.addOutputChannel(0, sti.MixedValueType.Double, "simulated")
+    target = sti.postTarget(sti.RawEventTargetDevice(device.getID()), "mean")
+    barrier = Barrier(4, timeout=5)
+    completed = Queue()
+
+    owner = ref(device)
+
+    def analyze(shot, options):
+        state = owner().postProcessingState()
+        barrier.wait()
+        completed.put((state.run, options["index"], state.phase))
+        return {"mean": options["index"]}
+
+    device.addPostProcessingTarget("mean", analyze)
+
+    def timing():
+        sti.event(channel, 10_000_000, 1.0)
+        for index in range(4):
+            sti.postProcess(target, {"index": index}, key="same")
+
+    shot = sti.makeshot(timing)
+    scheduler = device.getEngineScheduler()
+    parsed = scheduler.parse(sti.LocalShot(shot.shotconfig(), shot.rootgroup()))
+    wait_for(scheduler, parsed.pid)
+    wait_for(scheduler, scheduler.play(parsed.pid, shot.shotconfig().jobSourceID).sid)
+    results = [completed.get(timeout=8) for _ in range(4)]
+    assert len({run for run, _, _ in results}) == 4
+    assert sorted(index for _, index, _ in results) == list(range(4))
+    assert all(phase == "fit" for _, _, phase in results)
