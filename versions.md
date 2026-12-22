@@ -48,6 +48,39 @@ than only incrementing the conda build number.
 
 ## Release History
 
+### 3.8.0 - Sequence analysis and server restart recovery
+
+Features:
+
+* Run a post-processing callback once per sequence after playback and saving
+  finish. Collect shot results in sequence order, including playback and
+  save outcomes for each entry.
+* Track playback progress separately from the status of individual shot
+  callbacks and final sequence analysis.
+* Route sequence analysis through partner devices and load shot data on
+  demand. Keep the inputs available until the last reader finishes.
+* Limit the number of queued analysis requests, report stalled data fetches
+  and callbacks, and let callbacks respond to cancellation requests.
+* Run Python analysis in a separate process when a callback needs an
+  enforceable execution timeout.
+* Register short-lived clients as transient hubs to avoid accumulating
+  persistent naming-service entries. Updated Python clients can reconnect
+  after a server restart and submit new work without replaying interrupted jobs.
+
+Fixes:
+
+* Preserve grouped variable overrides when building shots and expanding
+  sequence rows.
+* Use system time zone data for scheduling without requiring a download
+  in the user's home directory.
+
+Documentation, examples, and tests:
+
+* Demonstrate sequence analysis with a three-point atom scan, isolated
+  image processing, and transient client registration.
+* Add regression tests for cancellation, delayed results, partner devices,
+  and recovery after a server restart.
+
 ### 3.7.5 - Partner event target availability (in progress)
 
 Fixes:
