@@ -28,6 +28,11 @@ TDeviceHub_i::~TDeviceHub_i()
 {
 }
 
+const char* TDeviceHub_i::_mostDerivedRepoId()
+{
+    return STI::TNetwork::TDeviceHub::_PD_repoId;
+}
+
 STI::TNetwork::THubPolicy* TDeviceHub_i::registrationPolicy()
 {
 	THubPolicy_var result = new THubPolicy;

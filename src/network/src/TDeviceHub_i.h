@@ -52,9 +52,7 @@ private:
 	// Legacy binaries narrow stale naming entries outside their exception
 	// handler. Keep the base type in the IOR so this narrow stays local.
 	// The derived skeleton still answers _is_a and registrationPolicy.
-	const char* _mostDerivedRepoId() override {
-		return STI::TNetwork::TDeviceHub::_PD_repoId;
-	}
+	const char* _mostDerivedRepoId() override;
 
 	const bool transient;
 	std::mutex links;
