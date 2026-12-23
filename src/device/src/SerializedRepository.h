@@ -8,6 +8,9 @@
 
 #include "utils/OrderedBufferMap.h"
 
+#include <array>
+#include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <mutex>
@@ -70,6 +73,21 @@ private:
     STI::Utils::OrderedBufferMap<STI::Utils::TimeStamp, ResultsPaths> cachedPaths;
 
     mutable std::mutex pathMutex;
+
+    // A shot filename is determined by its submission timestamp. Synchronize
+    // rewrites with reads of that file without locking the entire repository.
+    struct ShotArchive {
+        std::mutex mutex;
+        struct Context {
+            std::filesystem::file_time_type modified;
+            std::string text;
+        };
+        std::map<STI::Utils::TimeStamp, Context> contexts;
+    };
+    std::array<ShotArchive, 16> archives;
+    ShotArchive& archiveFor(const ShotID& id) {
+        return archives[id.submissionTime.nanos() % archives.size()];
+    }
 };
 
 

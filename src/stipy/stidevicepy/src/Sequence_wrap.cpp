@@ -1,3 +1,4 @@
+#include "SequenceAnalysisPy.h"
 #include <sti/engine/ParsedVar.h>
 #include <sti/engine/Sequence.h>
 #include <sti/engine/SequenceID.h>
@@ -124,6 +125,9 @@ void init_Sequence(py::module& m)
         .def_readwrite("type", &Sequence::type)
         .def_readwrite("shotConfig", &Sequence::shotConfig)
         .def_readwrite("sequenceTable", &Sequence::sequenceTable)
+        .def("postProcessSequence", &STI::Python::declareSequenceAnalysis<Sequence>,
+             py::arg("target"), py::arg("options") = py::none(), py::kw_only(), py::arg("key") = py::none(),
+             py::arg("collect") = py::none(), py::arg("wait") = py::none())
         .def("addEntry", py::overload_cast<const SequenceEntry&>(&Sequence::addEntry), py::arg("entry"))
         .def("addEntry", py::overload_cast<const SequenceIndex&, const std::set<ParsedVar>&>(&Sequence::addEntry), py::arg("index"), py::arg("overwritten"))
         .def("removeEntry", &Sequence::removeEntry, py::arg("index"))

@@ -122,11 +122,15 @@ LocalPersistenceManager::LocalPersistenceManager(const DeviceID& deviceID, const
 fileHolderFactory(fileHolderFactory),
 resultBuffer( config.get<int>("PersistenceManager", "resultBufferSize", 5) ),
 sequenceBuffer( config.get<int>("PersistenceManager", "sequenceBufferSize", 5) ),
+finalSequences( config.get<int>("PersistenceManager", "sequenceBufferSize", 5) ),
 deviceCollection(collection),
 versionManager(versionManager),
 basePath(basePath),
 importMaxBytes(config.get<unsigned>("PersistenceManager", "importMaxBytes", defaultImportMaxBytes))
 {
+    retention = std::make_shared<STI::Engine::SequenceRetention>(
+        config.get<unsigned>("PersistenceManager", "sequenceMaxRuns", 32).get(),
+        config.get<uint64_t>("PersistenceManager", "sequenceMaxBytes", 1073741824).get());
     importRegistry = std::make_shared<ImportRegistryState>();
 
     auto server = std::make_shared<STI::Utils::LocalFileServer>(deviceID);
@@ -739,6 +743,10 @@ bool LocalPersistenceManager::findShot(const STI::Engine::ShotID& sid)
         }
     }
 
+    if (sid.parseID.shotType == ShotType::SequenceEntry && retention->contains(sid)) {
+        return true;
+    }
+
     return findShotLocal(sid);
 }
 
@@ -766,11 +774,28 @@ bool LocalPersistenceManager::getParseResult(const STI::Engine::ParseID& pid, st
     return false;
 }
 
+std::shared_ptr<STI::Engine::SequenceInputs> LocalPersistenceManager::beginSequenceInputs(
+    STI::Engine::SequenceResult& result, const std::shared_ptr<PersistenceManager>& owner)
+{
+    return retention->begin(result, owner);
+}
+
+STI::Device::SequenceRetentionUsage LocalPersistenceManager::sequenceRetentionUsage() const
+{
+    return retention->usage();
+}
+
 bool LocalPersistenceManager::getShotResult(const STI::Engine::ShotID& sid, std::shared_ptr<STI::Engine::ShotResult>& result)
 {
     std::shared_ptr<PersistenceManager> delegate;
     bool hasDelegate = false;
 
+    if (sid.parseID.shotType == ShotType::SequenceEntry) {
+        if (auto saved = retention->find(sid)) {
+            result = std::move(saved);
+            return true;
+        }
+    }
     if (hasDelegate && delegate != 0) {
         if(delegate->getShotResult(sid, result)) {
             return true;
@@ -815,11 +840,16 @@ bool LocalPersistenceManager::addToBuffer(const std::shared_ptr<STI::Engine::Seq
     if (sequenceResult == 0) return false;
 
     std::shared_ptr<STI::Engine::SequenceResult> bufferedResult;
-    if (sequenceBuffer.addAndRemove(sequenceResult->seqid, sequenceResult, bufferedResult)) {
-        //The buffer was full. Need to save old bufferedResult to disk;
-        return saveSequenceLocal(bufferedResult, false);
+    {
+        std::lock_guard lock(sequenceCacheMutex);
+        const auto& id = sequenceResult->seqid;
+        if (finalSequences.contains(id) || sequenceBuffer.contains(id)) return true;
+        if (!sequenceBuffer.addAndRemove(id, sequenceResult, bufferedResult)) {
+            return sequenceBuffer.contains(id);
+        }
     }
-    return sequenceBuffer.contains(sequenceResult->seqid);
+    // Save the evicted entry outside the cache lock.
+    return saveSequenceLocal(bufferedResult, false);
 }
 
 
@@ -837,8 +867,10 @@ bool LocalPersistenceManager::saveShot(const STI::Engine::ShotID& sid,
     }
 
     std::shared_ptr<STI::Engine::SequenceResult> sequenceResult;
-    if (sid.parseID.shotType == ShotType::SequenceEntry && 
-        getSequenceResult(sid.parseID.sequenceEntryID.seqID, sequenceResult)) {
+    // Only update mutable buffered plans. Re-saving a reader's submission
+    // snapshot after eviction would overwrite later incremental updates.
+    if (sid.parseID.shotType == ShotType::SequenceEntry &&
+        sequenceBuffer.get(sid.parseID.sequenceEntryID.seqID, sequenceResult)) {
         
         if (!updateSequence(sid.parseID.sequenceEntryID, sid, STI::Engine::EngineJobStatus::Completed, isOwner)) {
             saveSequence(sequenceResult, isOwner);
@@ -940,9 +972,7 @@ bool LocalPersistenceManager::saveSequence(const std::shared_ptr<STI::Engine::Se
         //if failed, save locally
     }
     
-    if (!sequenceBuffer.contains(sequenceResult->seqid) ) {
-        addToBuffer(sequenceResult);
-    }
+    addToBuffer(sequenceResult);
 
     //would help to have a way to update a sequence;  updateSequence(sequenceID, shotResult)
 
@@ -1026,6 +1056,8 @@ bool LocalPersistenceManager::saveShotLocal(const STI::Engine::ShotID& sid,
         collector->getResults()->status = shotStatus;
         if (fullShotResult->shotResult != 0) {
             collector->getResults()->jobOwner = fullShotResult->shotResult->jobOwner;
+            // Recollecting an XML reload cannot recover omitted V3 context.
+            collector->getResults()->loadedFromXml = fullShotResult->shotResult->loadedFromXml;
         }
     }
 
@@ -1035,11 +1067,18 @@ bool LocalPersistenceManager::saveShotLocal(const STI::Engine::ShotID& sid,
 
     // addToBuffer(fullShotResult);     //causes infinite recursion with call to saveShotLocal
 
-    bool success = repo->saveShot(sid, fullShotResult);
-
-    if (!success) {
-        success = defaultRepository->saveShot(sid, fullShotResult);
+    std::shared_ptr<ShotResult> pin;
+    auto transient = std::dynamic_pointer_cast<TransientRepository>(repo);
+    if (transient && isOwner && fullShotResult->shotResult && sid.parseID.shotType == ShotType::SequenceEntry) {
+        pin = transient->pinFiles(fullShotResult->shotResult);
     }
+    bool success = repo->saveShot(sid, fullShotResult);
+    if (!success) {
+        repo = defaultRepository;
+        success = repo->saveShot(sid, fullShotResult);
+        pin.reset();
+    }
+    if (success && isOwner) retention->record(sid, fullShotResult->shotResult, repo, pin);
 
     if (isOwner && isPartial(fullShotResult->shotResult)) {
         //add to list of partial shots; need to attempt to transfer this result again later
@@ -1126,13 +1165,33 @@ void LocalPersistenceManager::addSequence(const std::shared_ptr<STI::Engine::Seq
 }
 
 
+std::shared_ptr<STI::Engine::SequenceResult> LocalPersistenceManager::cacheFinalSequence(
+    const std::shared_ptr<const STI::Engine::SequenceResult>& result)
+{
+    std::lock_guard lock(sequenceCacheMutex);
+    retention->publish(result);
+    finalSequences.add(result->seqid, result);
+    std::shared_ptr<STI::Engine::SequenceResult> live;
+    if (sequenceBuffer.get(result->seqid, live)) {
+        sequenceBuffer.remove(result->seqid); // never fall back to stale metadata after eviction
+    }
+    return live;
+}
+
 bool LocalPersistenceManager::getSequenceResult(const STI::Engine::SequenceID& id, std::shared_ptr<STI::Engine::SequenceResult>& sequenceResult)
 {
-    if (sequenceBuffer.get(id, sequenceResult) && (sequenceResult != 0) ) {
-        return true;
+    std::shared_ptr<const STI::Engine::SequenceResult> frozen;
+    std::shared_ptr<STI::Engine::SequenceResult> live;
+    {
+        std::lock_guard lock(sequenceCacheMutex);
+        if (!finalSequences.get(id, frozen) && !sequenceBuffer.get(id, live)) {
+            frozen = retention->snapshot(id);
+            if (!frozen) return false;
+        }
     }
-    //not found in buffer; check repository
-    return false;
+    // Replacing the caller's previous result can also run a user destructor.
+    sequenceResult = frozen ? frozen->copy() : std::move(live);
+    return true;
 }
 
 bool LocalPersistenceManager::getSequenceLocal(const STI::Engine::SequenceID& seqid, std::shared_ptr<STI::Engine::SequenceResult>& sequenceResult)

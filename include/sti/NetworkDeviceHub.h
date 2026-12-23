@@ -1,6 +1,8 @@
 #ifndef STI_NETWORK_NETWORKDEVICEHUB_H
 #define STI_NETWORK_NETWORKDEVICEHUB_H
 
+#include <atomic>
+#include <mutex>
 #include <sti/LocalDeviceHub.h>
 
 #include <sti/device/Device.h>
@@ -31,17 +33,22 @@ class ORBManager;
 class RemoteDeviceHub;
 
 
+enum class HubLifetime { Persistent, Transient };
+
 class NetworkDeviceHub
 {
 public:
 
 	NetworkDeviceHub(const std::string& nameServiceAddress);
-	NetworkDeviceHub(const std::string& nameServiceAddress, const STI::Utils::Configuration& config);	
+	NetworkDeviceHub(const std::string& nameServiceAddress, const STI::Utils::Configuration& config);
+	NetworkDeviceHub(const std::string& nameServiceAddress, const STI::Utils::Configuration& config, HubLifetime lifetime);
 	NetworkDeviceHub(const STI::Utils::Configuration& config);
+	NetworkDeviceHub(const STI::Utils::Configuration& config, HubLifetime lifetime);
 
 	NetworkDeviceHub(const HubID& hubID, const std::string& nameServiceAddress);
 	NetworkDeviceHub(const HubID& hubID, const std::string& nameServiceAddress, const STI::Utils::Configuration& config);
 	NetworkDeviceHub(const HubID& hubID, const STI::Utils::Configuration& config);
+	NetworkDeviceHub(const HubID& hubID, const STI::Utils::Configuration& config, HubLifetime lifetime);
 
 	~NetworkDeviceHub();
 	
@@ -98,7 +105,7 @@ private:
 	void pruneHubConnections();
 	bool cleanupStaleNodeReferencesAfterTopologyChange();
 
-	bool registerHubContext();
+	bool registerHubContext(bool initialTargetsOnly = false);
 	bool unregisterHubContext();
 	void refreshHubContext();
 
@@ -106,7 +113,7 @@ private:
 	std::string makeHubContext(const std::string& baseContext, const HubID& hubID);
 	
 	bool getRemoteHub(const std::string& remoteHubContext, std::shared_ptr<RemoteDeviceHub>& remoteHub, std::ostream& errorBuf);
-	bool connectRemoteHub(const std::string& remoteHubContext);
+	bool connectRemoteHub(const std::string& path, const HubID& id);
 	bool getPeerHubIDFromOwnContext(const std::string& hubObjectContext, HubID& peerHubID) const;
 	bool isConnectedHubAlive(const HubID& hubID) const;
 
@@ -117,6 +124,10 @@ private:
 
 	std::shared_ptr<STI::Utils::TaskScheduler> refreshScheduler;
 
+	const HubLifetime lifetime;
+	std::atomic<bool> active{false};
+	std::mutex targetMutex;
+	std::set<HubID> targets();
 	std::set<HubID> targetHubs;	//std::set so they are unique (only one copy of each)
 	bool selfRebindEnabled;
 	double selfRebindIntervalSeconds;
@@ -135,12 +146,11 @@ private:
 		std::chrono::steady_clock::time_point lastFailure;
 	};
 
-	std::map<std::string, STI::Network::HubID> contextToHubID;
 	std::map<std::string, PruneSuspect> pruneSuspects;
 
 	std::string _nameServiceAddress;
 	bool _usingDefaultHubID;
-	bool useAutoTargetHubIDs;
+	std::atomic<bool> useAutoTargetHubIDs;
 	
 	//makes sure default names are unique
 	static std::string nextHubName();

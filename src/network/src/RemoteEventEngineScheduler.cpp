@@ -1,4 +1,7 @@
+#include "convert/Convert_PostProcessing.h"
 #include "RemoteEventEngineScheduler.h"
+#include "convert/Convert_SequenceAnalysis.h"
+#include <sti/engine/RawEventGroup.h>
 
 #include "generated/deviceNet.h"
 #include "generated/orbTypes.h"
@@ -30,6 +33,7 @@
 #include "RemoteEventEngineDependencyParser.h"
 
 #include <memory>
+#include <stdexcept>
 
 
 using STI::Network::RemoteEventEngineScheduler;
@@ -169,13 +173,19 @@ AddSequenceStatus RemoteEventEngineScheduler::addSequence(const std::shared_ptr<
 	}
 
 	try {
-		auto tAddSequenceStatus = getTRef()->addSequence(tSequence,
-				convert<EngineJobSourceID, TEngineJobSourceID>(source));	//remote call
+        auto origin = convert<EngineJobSourceID, TEngineJobSourceID>(source);
+        STI::TNetwork::TAddSequenceStatus_var tAddSequenceStatus = sequence->sequenceAnalysis.empty()
+            ? getTRef()->addSequence(tSequence, origin)
+            : getTRef()->addSequenceV4(tSequence, origin, toWire(sequence->sequenceAnalysis));
 
-		if (tAddSequenceStatus != 0) {
-			addSequenceStatus = convert<TAddSequenceStatus, AddSequenceStatus>(*tAddSequenceStatus);			
+		if (tAddSequenceStatus.operator->()) {
+			addSequenceStatus = convert<TAddSequenceStatus, AddSequenceStatus>(tAddSequenceStatus.in());
 		}
 	}
+    catch (const CORBA::BAD_OPERATION&) {
+        if (!sequence->sequenceAnalysis.empty())
+            throw std::runtime_error("Sequence analysis requires a V4 scheduler");
+    }
 	catch (CORBA::TRANSIENT&) {
 	}
 	catch (CORBA::SystemException&) {
@@ -223,8 +233,28 @@ void RemoteEventEngineScheduler::cancelSequence(const SequenceID& seqid)
 	}
 }
 
+// Preserve the scheduler's depth-first declaration order. Only inspect local
+// submissions, before taking schedulerMutex or transferring the shot callback.
+static auto submissionAnalysis(const std::shared_ptr<Shot>& shot)
+{
+    std::vector<STI::Engine::SequenceAnalysis> requests;
+    if (auto local = std::dynamic_pointer_cast<NetworkShotWrapper>(shot)) {
+        std::shared_ptr<STI::Engine::RawEventGroup> root;
+        local->getRootEventGroup(root);
+        auto visit = [&](auto& self, const auto& group) -> void {
+            if (!group) return;
+            const auto& items = group->sequenceAnalysis;
+            requests.insert(requests.end(), items.begin(), items.end());
+            for (const auto& child : group->getSubgroups()) self(self, child);
+        };
+        visit(visit, root);
+    }
+    return STI::Network::toWire(requests);
+}
+
 ParseJobStatus RemoteEventEngineScheduler::parse(const std::shared_ptr<Shot>& shot, const SequenceEntryID& sequenceEntryID)
 {
+    auto declarations = submissionAnalysis(shot);
 	std::unique_lock<std::mutex> schedulerLock(schedulerMutex);
 
 	ParseJobStatus parseJobStatus;
@@ -239,13 +269,16 @@ ParseJobStatus RemoteEventEngineScheduler::parse(const std::shared_ptr<Shot>& sh
 	}
 
 	try {
-		auto tParseJobStatus = getTRef()->parseSeqEntry(tShot,
-				convert<SequenceEntryID, TSequenceEntryID>(sequenceEntryID));	//remote call
-
-		if (tParseJobStatus != 0) {
-			parseJobStatus = convert<TParseJobStatus, ParseJobStatus>(*tParseJobStatus);			
-		}
+        auto entry = convert<SequenceEntryID, TSequenceEntryID>(sequenceEntryID);
+        STI::TNetwork::TParseJobStatus_var result = declarations.length()
+            ? getTRef()->parseSeqV4(tShot, entry, true, declarations)
+            : getTRef()->parseSeqEntry(tShot, entry);
+        if (result.operator->()) parseJobStatus = convert<TParseJobStatus, ParseJobStatus>(result.in());
 	}
+    catch (const CORBA::BAD_OPERATION&) {
+        if (declarations.length())
+            throw std::runtime_error("Sequence analysis requires a V4 scheduler");
+    }
 	catch (CORBA::TRANSIENT&) {
 	}
 	catch (CORBA::SystemException&) {
@@ -259,6 +292,7 @@ ParseJobStatus RemoteEventEngineScheduler::parse(const std::shared_ptr<Shot>& sh
 
 ParseJobStatus RemoteEventEngineScheduler::parse(const std::shared_ptr<Shot>& shot, const SequenceID& sequenceID)
 {
+    auto declarations = submissionAnalysis(shot);
 	std::unique_lock<std::mutex> schedulerLock(schedulerMutex);
 
 	ParseJobStatus parseJobStatus;
@@ -273,13 +307,16 @@ ParseJobStatus RemoteEventEngineScheduler::parse(const std::shared_ptr<Shot>& sh
 	}
 
 	try {
-		auto tParseJobStatus = getTRef()->parseSeq(tShot,
-				convert<SequenceID, TSequenceID>(sequenceID));	//remote call
-
-		if (tParseJobStatus != 0) {
-			parseJobStatus = convert<TParseJobStatus, ParseJobStatus>(*tParseJobStatus);			
-		}
+        auto entry = convert<SequenceEntryID, TSequenceEntryID>(SequenceEntryID(sequenceID, {}));
+        STI::TNetwork::TParseJobStatus_var result = declarations.length()
+            ? getTRef()->parseSeqV4(tShot, entry, false, declarations)
+            : getTRef()->parseSeq(tShot, entry.seqID);
+        if (result.operator->()) parseJobStatus = convert<TParseJobStatus, ParseJobStatus>(result.in());
 	}
+    catch (const CORBA::BAD_OPERATION&) {
+        if (declarations.length())
+            throw std::runtime_error("Sequence analysis requires a V4 scheduler");
+    }
 	catch (CORBA::TRANSIENT&) {
 	}
 	catch (CORBA::SystemException&) {
@@ -451,15 +488,16 @@ void RemoteEventEngineScheduler::addJob(const std::shared_ptr<EventEngineJob>& n
 	}
 }
 
-void RemoteEventEngineScheduler::distributePostProcessing(const std::vector<PostProcessRequest>& requests,
+std::vector<STI::Engine::PostProcessAdmission> RemoteEventEngineScheduler::distributePostProcessing(const std::vector<PostProcessRequest>& requests,
 														  const std::shared_ptr<EventEngineDependencyTree>& tree,
 														  const ShotID& shotID, const DeviceID& jobOwnerID)
 {
-	std::unique_lock<std::mutex> schedulerLock(schedulerMutex);
-
-	if (isDisabled()) return;
-
-	if (tree == 0) return;
+	// Take a reference under the holder lock. A slow analysis RPC must not
+	// monopolize schedulerMutex while later shots parse or play.
+	auto remote = getTRef();
+	using Admission = STI::Engine::PostProcessAdmission;
+	std::vector<Admission> results(requests.size(), Admission::Unreachable);
+	if (CORBA::is_nil(remote) || !tree) return results;
 
 	try {
 		TPostProcessRequestSeq tRequests;
@@ -468,16 +506,25 @@ void RemoteEventEngineScheduler::distributePostProcessing(const std::vector<Post
 		TEventEngineDependencyTree tTree;
 		convert<EventEngineDependencyTree, TEventEngineDependencyTree>(*tree, tTree);
 
-		getTRef()->distributePostProcessing(tRequests, tTree,
-			convert<ShotID, TShotID>(shotID), convert<DeviceID, TDeviceID>(jobOwnerID));	//remote call
+		STI::TNetwork::TPostProcessAdmissions_var reply;
+        STI::TNetwork::TAnalysisRoutes previews;
+        previews.length(requests.size());
+        for (CORBA::ULong i = 0; i < previews.length(); ++i)
+            previews[i] = toWire(requests[i].identity.preview);
+        try {
+            reply = remote->distributePostProcessingV5(tRequests, tTree,
+                convert<ShotID, TShotID>(shotID), convert<DeviceID, TDeviceID>(jobOwnerID), previews);
+        } catch (const CORBA::BAD_OPERATION&) {
+            reply = remote->distributePostProcessingV2(tRequests, tTree,
+			convert<ShotID, TShotID>(shotID), convert<DeviceID, TDeviceID>(jobOwnerID));
+        }
+		if (reply->length() == results.size()) {
+			for (CORBA::ULong i = 0; i < reply->length(); ++i) results[i] = fromWire(reply[i]);
+		}
 	}
-	catch (CORBA::TRANSIENT&) {
+	catch (const CORBA::Exception&) {
 	}
-	catch (CORBA::SystemException&) {
-	}
-	catch (CORBA::Exception&)
-	{
-	}
+	return results;
 }
 
 void RemoteEventEngineScheduler::cancelJob(const EngineJobID& jobID)

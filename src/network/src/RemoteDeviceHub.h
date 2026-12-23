@@ -10,6 +10,7 @@
 #include "generated/deviceNet.h"
 #include "TReferenceHolder.h"
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -27,6 +28,15 @@ public:
 
 	RemoteDeviceHub(::STI::TNetwork::TDeviceHub_var deviceHub);
 
+	enum class Policy { Unknown, Legacy, Persistent, Transient };
+	bool permitsPublication() const {
+		return registration == Policy::Persistent || registration == Policy::Legacy;
+	}
+	bool exchanged() const { return exchangeComplete.load(); }
+	void markExchanged() { exchangeComplete = true; }
+	const std::string& incarnationID() const { return incarnation; }
+	Policy policy() const { return registration; }
+	bool sameInstance(const RemoteDeviceHub& other) const;
 	bool addHub(const HubID& id, const std::shared_ptr<DeviceHub>& hub);
 	bool removeHub(const HubID& id);
 
@@ -49,7 +59,9 @@ public:
 
 private:
 
-	void _getHubID();
+	std::atomic<bool> exchangeComplete{false};
+	Policy registration = Policy::Unknown;
+	std::string incarnation;
 
 	mutable std::mutex hubMutex;
 

@@ -28,12 +28,14 @@ public:
     EventEngineManager(const EngineID& engineID, const std::shared_ptr<LocalEventEngine>& engine, LocalEventEngineScheduler* scheduler);
     ~EventEngineManager();
 
-    bool submitJob(const std::shared_ptr<EventEngineJob>& job);
+    bool reserveJob(const std::shared_ptr<EventEngineJob>& job);
+    void startJob();
     // void joinJobThread();
     bool getJob(std::shared_ptr<EventEngineJob>& job);
 
     bool jobRunning();
-    void abortJob();
+    void abortJob(const std::shared_ptr<EventEngineJob>& expected = {});
+    void clearEngine();
     void unloadEngine();
     
     void handleParseMessage(const std::shared_ptr<STI::Device::EngineSchedulerMessage>& evt);
@@ -48,6 +50,7 @@ public:
 private:
 
     void runJob();
+    void clearIfIdle(std::unique_lock<std::mutex>& lock);
 
     LocalEventEngineScheduler* scheduler;
 
@@ -58,6 +61,11 @@ private:
 
 	std::thread jobThread;
 	bool running;
+    bool stopping = false;
+    bool clearPending = false;
+    bool clearing = false;
+    bool starting = false;
+    bool cancelOnStart = false;
 	bool jobFinished;
 
 	mutable std::mutex jobMutex;

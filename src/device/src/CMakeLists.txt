@@ -101,6 +101,7 @@ add_library(stidevice SHARED
     LocalMonitor.cpp
     LocalMonitorManager.cpp
     LocalDevice.cpp
+    LocalDeviceHub.cpp
     LocalDeviceHelpers.cpp
     LocalDeviceMessageDispatcher.cpp
     LocalDeviceMessageHandler.cpp
@@ -152,6 +153,7 @@ add_library(stidevice SHARED
     SequenceID.cpp
     SequenceJob.cpp
     SequenceResult.cpp
+    SequenceRetention.cpp
     ShotConfig.cpp
     ShotID.cpp
     ShotResult.cpp
@@ -176,23 +178,21 @@ if(NOT TARGET sti3::stidevice)
   add_library(sti3::stidevice ALIAS stidevice)
 endif()
 
-if(MSVC)
-# elseif(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 13.0)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+   CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13.0)
+  # The bundled date library cannot read Windows time zones in OS mode.
+  if(WIN32 OR NOT UNIX)
+    message(FATAL_ERROR "GCC < 13 requires Unix zoneinfo for offline appointments. "
+                        "Use a compiler with native C++20 chrono time zones.")
+  endif()
 
-elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
-        CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13.0)
-  message("Using date.h")
-  message("STI_BASE_DIR: ${STI_BASE_DIR}")
-  # versions of gcc < 13 do not support std::chrono features required by AppointmentTask.cpp
-  # using date.h instead
-  find_package(CURL REQUIRED)
+  message(STATUS "Using bundled date with system zoneinfo")
   target_sources(stidevice PRIVATE ${STI_BASE_DIR}/src/device/src/extern/date/tz.cpp)
-  target_compile_definitions(stidevice PRIVATE USE_DATE_LIB=1)
-  # target_link_libraries(stidevice PRIVATE ${CURL_LIBRARY})
-  # message("CURL_LIBRARY: ${CURL_LIBRARY}")
-  target_link_libraries(stidevice
-    PRIVATE
-      CURL::libcurl
+  target_compile_definitions(stidevice PRIVATE
+    USE_DATE_LIB=1
+    USE_OS_TZDB=1
+    HAS_REMOTE_API=0
+    AUTO_DOWNLOAD=0
   )
 else()
   message(STATUS "Using native std::chrono (GCC >= 13 or non-GNU toolchain)")

@@ -98,6 +98,7 @@ public:
                 const std::shared_ptr<STIPyLibDevice>& libDevice, 
                 const STI::Device::DeviceID& serverID);
     virtual ~STIPyServer();
+    std::shared_ptr<STI::Device::Device> currentDevice() const override;
 
     void setChannels(const pybind11::dict& channels);
 

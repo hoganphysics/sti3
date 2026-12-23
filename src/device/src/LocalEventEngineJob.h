@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 
@@ -82,6 +83,17 @@ public:
     const std::vector<EnginePlayingMessage>& getPlayMessages() const { return playingMessages; }
 
 private:
+    friend class LocalEventEngine;
+    friend class LocalEventEngineScheduler;
+
+    struct Attempt;
+    std::shared_ptr<Attempt> attempt;
+    void recordParseErrors(const std::vector<EngineParsingMessage>& messages);
+
+    // Local sequence subjobs retain this through successful dispatch.
+    // A failed parse reports its diagnostics through ParseComplete instead.
+    std::shared_ptr<struct ParseWithdrawal> parentParseWait;
+
 
     STI::Device::DeviceID jobOwner;    
     std::shared_ptr<Shot> shot_;

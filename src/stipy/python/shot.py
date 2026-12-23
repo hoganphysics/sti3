@@ -22,8 +22,8 @@ def meas(self, target, time, value=MixedValue(), group="") :
         return _meas(self, target, time, _makeStackTrace(), group)
     else:
         return _meas(self, target, time, value, _makeStackTrace(), group)
-def postProcess(self, target, options=None) :
-    return self.rootgroup().postProcess(target, options)
+def postProcess(self, target, options=None, *, key=None) :
+    return self.rootgroup().postProcess(target, options, key=key)
 
 
 setattr(STIPyShot, 'var', var)

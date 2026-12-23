@@ -1,4 +1,6 @@
 #include "LocalDevicePy.h"
+#include "LocalPostProcessingManager.h"
+#include "SequenceAnalysisPy.h"
 #include "DevicePy.h"
 #include "ChannelManagerPy.h"
 #include "LocalLogManager.h"
@@ -99,7 +101,12 @@ LocalDevicePy::LocalDevicePy(const std::string& name, const std::string& address
 LocalDevicePy::~LocalDevicePy()
 {
     if (device != 0) {
-        device->disable();
+        // Joining the final worker may require it to reacquire the GIL.
+        if (PyGILState_Check()) {
+            py::gil_scoped_release release;
+            device->disable();
+        }
+        else device->disable();
     }
 }
 
@@ -328,21 +335,17 @@ STI::Device::PostProcessingTargetBuilder LocalDevicePy::addPostProcessingTarget(
         throw std::invalid_argument("addPostProcessingTarget requires a valid callable.");
     }
 
-    //Bridge the Python callable into the C++ PostProcessingFunction. The worker
-    //thread runs without the GIL, so acquire it around the callback and translate
-    //a Python exception into a C++ exception (the manager reports it as Failed). The
-    //worker has already pulled the ShotResult from the owning device.
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    device->getPostProcessingManager(manager);
+    auto local = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(manager);
+    if (!local) throw std::runtime_error("Local post-processing unavailable");
+
     auto gil_function = [function](const std::shared_ptr<STI::Engine::ShotResult>& shotResult,
-                                   const STI::Utils::MetaData& options) -> STI::Utils::MetaData {
+                                   const STI::Utils::MetaData& options,
+                                   const STI::Engine::AnalysisValue::Map* typed) -> STI::Utils::MetaData {
         pybind11::gil_scoped_acquire acquire;
-
-        py::dict optionsDict;
-        for (const auto& key : options.keys()) {
-            STI::Python::MixedValuePy value(options.getMetaData(key));
-            optionsDict[key.c_str()] = value.getValue_py();
-        }
-
         try {
+            auto optionsDict = STI::Python::pythonShotOptions(options, typed);
             py::object result = function(shotResult, optionsDict);
 
             STI::Utils::MetaData resultMetaData;
@@ -364,7 +367,7 @@ STI::Device::PostProcessingTargetBuilder LocalDevicePy::addPostProcessingTarget(
         }
     };
 
-    return device->addPostProcessingTarget(name, gil_function, description);
+    return local->addTypedTarget(name, std::move(gil_function), description);
 }
 
 void LocalDevicePy::addMetadata(const std::string& key, const pybind11::object& value)

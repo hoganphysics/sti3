@@ -75,6 +75,8 @@ add_executable(sti3_test_device
   device/eventengine_missing_partner_tests.cpp
   device/eventengine_stop_engine_tests.cpp
   device/eventengine_sequence_mode_tests.cpp
+  device/sequencejob_tests.cpp
+  device/sequenceretention_tests.cpp
   device/raweventgroup_tests.cpp
   device/shotid_tests.cpp
   device/shotresult_tests.cpp
@@ -84,6 +86,7 @@ add_executable(sti3_test_device
   device/logid_tests.cpp
   device/logrecordfile_tests.cpp
   device/legacyshotrepository_tests.cpp
+  device/serializedrepository_tests.cpp
   device/versionmanager_tests.cpp
   device/postprocesstarget_tests.cpp
   device/postprocessingmanager_tests.cpp
@@ -143,10 +146,26 @@ elseif(TARGET sti3::stidevice)
   list(APPEND _sti3_test_device_runtime_dirs "$<TARGET_FILE_DIR:sti3::stidevice>")
 endif()
 
+# Run callback deadlock regressions in separate, time-bounded processes.
 catch_discover_tests(sti3_test_device
+  TEST_SPEC "[playcallback]"
+  PROPERTIES TIMEOUT 12
   DISCOVERY_MODE PRE_TEST
   DL_PATHS ${_sti3_test_device_runtime_dirs}
 )
+
+catch_discover_tests(sti3_test_device
+  TEST_SPEC "~[playcallback]"
+  DISCOVERY_MODE PRE_TEST
+  DL_PATHS ${_sti3_test_device_runtime_dirs}
+)
+
+if(UNIX)
+  # A developer's cached tzdata must not hide a dependency on ~/Downloads.
+  add_test(NAME "Scheduler uses system time zones without a home directory"
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=TZ HOME=/dev/null
+            "$<TARGET_FILE:sti3_test_device>" "*AppointmentTask*")
+endif()
 
 
 
@@ -158,6 +177,7 @@ catch_discover_tests(sti3_test_device
 add_executable(sti3_test_network
   network/exportedfileserver_tests.cpp
   network/networkdevicehub_tests.cpp
+  network/sequencepeer_tests.cpp
   network/convert/basic_convert_tests.cpp
   network/convert/enum_convert_tests.cpp
   network/convert/record_convert_tests.cpp

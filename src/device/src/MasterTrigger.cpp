@@ -5,7 +5,7 @@ using STI::Device::DeviceID;
 
 
 MasterTrigger::MasterTrigger(const STI::Device::DeviceID& triggerDevice) 
-: triggerDevice(triggerDevice), running(false)
+: triggerDevice(triggerDevice), running(true)
 {
     status.clear();
 }
@@ -15,7 +15,9 @@ void MasterTrigger::arm(const std::vector<STI::Device::DeviceID>& ids)
 	std::unique_lock<std::mutex> mtriggerLock(mtriggerMutex);
 
 	status.clear();
-	running = false;
+	// A new arm cycle resets stop. Entering a wait must not lose a stop
+	// issued between launching the playback thread and waiting for it.
+	running = true;
 
 	for (auto& id : ids) {
 		status[id] = MasterTrigger::TriggerStatus::Arming;
@@ -33,7 +35,6 @@ void MasterTrigger::waitForArm()
 {
 	//Wait for all devices to be in WaitingForTrigger state; device callback to this when then are ready
 	std::unique_lock<std::mutex> mtriggerLock(mtriggerMutex);
-	running = true;
 
 	while (running && !_allStatusMatch(MasterTrigger::TriggerStatus::Waiting)) {
 		mtriggerCondition.wait(mtriggerLock);
@@ -45,7 +46,6 @@ bool MasterTrigger::waitForArmFor(std::chrono::milliseconds timeout, std::vector
 	pending.clear();
 
 	std::unique_lock<std::mutex> mtriggerLock(mtriggerMutex);
-	running = true;
 
 	const auto ready = [this]() {
 		return !running || _allStatusMatch(MasterTrigger::TriggerStatus::Waiting);

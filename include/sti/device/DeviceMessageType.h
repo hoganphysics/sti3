@@ -19,7 +19,9 @@ enum class DeviceMessageType {
 	EngineParser,
 	EngineStatus,
 	PostProcessingComplete,
-	Unknown };
+	SequencePostProcessingComplete,
+	SequenceAnalysisUpdate,
+	Unknown, AnalysisPreview };
 
 //Adding a new DeviceMessageType:
 //DeviceMessage.h: Add new derived class.

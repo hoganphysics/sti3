@@ -66,7 +66,7 @@ void meas(const STI::Engine::RawEventTarget& target, double time, const STI::Eng
 void set_trigger(const STI::Device::DeviceID& deviceID, const STI::Engine::StackTrace& stackTrace);
 void set_trigger(const STI::Engine::RawEventTargetDevice& device, const STI::Engine::StackTrace& stackTrace);
 
-void postProcess(const STI::Engine::PostProcessTarget& target, const pybind11::object& options, const STI::Engine::StackTrace& stackTrace);
+void postProcess(const STI::Engine::PostProcessTarget& target, const pybind11::object& options, const STI::Engine::StackTrace& stackTrace, const std::string& key = "");
 
 STI::Engine::RawEventTargetDevice dev(const std::string& deviceName);  //abstract device
 STI::Engine::RawEventTargetDevice dev(const std::string& name, const std::string& address, unsigned module);

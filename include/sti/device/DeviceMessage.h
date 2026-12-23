@@ -1,6 +1,7 @@
 #ifndef STI_DEVICE_DEVICEMESSAGE_H
 #define STI_DEVICE_DEVICEMESSAGE_H
 
+#include <sti/engine/PostProcessIdentity.h>
 #include <sti/device/DeviceID.h>
 #include <sti/device/Monitor.h>
 #include <sti/fwd/EventEngine_fwd.h>
@@ -708,6 +709,62 @@ public:
 enum class PostProcessingStatus { Success, Failed };
 
 
+// Each update is self-contained so observers can join after acquisition.
+class SequenceAnalysisUpdateMessage : public DeviceMessage
+{
+public:
+    explicit SequenceAnalysisUpdateMessage(const DeviceTrace& trace)
+        : DeviceMessage(trace, getMessageClassType()) {}
+
+    static DeviceMessageType getMessageClassType() { return DeviceMessageType::SequenceAnalysisUpdate; }
+
+    STI::Engine::SequenceID seqid;
+    DeviceID owner;
+    std::string requestId;
+    std::string targetName;
+    std::size_t finished = 0;
+    std::optional<std::size_t> total;
+    std::string run = "acquiring";
+    std::string collection = "off";
+    std::string analysis = "pending";
+    STI::Utils::MetaData results;
+    std::string errorMessage;
+};
+
+// One authoritative preview for each observation. The legacy feeds stay separate.
+class AnalysisPreviewMessage : public DeviceMessage
+{
+public:
+    explicit AnalysisPreviewMessage(const DeviceTrace& trace)
+        : DeviceMessage(trace, getMessageClassType()), state(trace) {}
+    static DeviceMessageType getMessageClassType() { return DeviceMessageType::AnalysisPreview; }
+
+    SequenceAnalysisUpdateMessage state;
+    Engine::AnalysisRoute route;
+    std::optional<std::string> key;
+    std::optional<Engine::ShotID> shot;
+    std::uint32_t ordinal = 0;
+};
+
+class SequencePostProcessingCompleteMessage : public DeviceMessage
+{
+public:
+    explicit SequencePostProcessingCompleteMessage(const DeviceTrace& trace)
+        : DeviceMessage(trace, getMessageClassType()) {}
+
+    static DeviceMessageType getMessageClassType() { return DeviceMessageType::SequencePostProcessingComplete; }
+
+    STI::Engine::SequenceID seqid;
+    DeviceID owner;
+    DeviceID targetDevice;
+    std::string targetName;
+    std::string requestId;
+    std::optional<std::string> key;
+    PostProcessingStatus status = PostProcessingStatus::Failed;
+    STI::Utils::MetaData results;
+    std::string errorMessage;
+};
+
 //Broadcast (pub-sub) when a post-processing target finishes running. Interested
 //devices subscribe via addFilter<PostProcessingCompleteMessage> and import the
 //results. See docs/notes/postProcess.md, decision 3.
@@ -724,6 +781,8 @@ public:
 
 	STI::Engine::ShotID shotID;
 	std::string targetName;
+	STI::Engine::PostProcessIdentity identity;
+	STI::Utils::MetaData options;
 	PostProcessingStatus status;
 	STI::Utils::MetaData results;     //empty when status == Failed
 	std::string errorMessage;         //empty when status == Success

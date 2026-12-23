@@ -341,8 +341,13 @@ void ORBManager::getObjectContexts(const std::string& baseContext, const std::st
 	getNamingContext(baseContext, baseContextVar);
 	CosNaming::NamingContext_var base(baseContextVar);
 
-	COSBindingNode node(baseContext, base);
-	node.getLiveLeafs(objectName, objContexts);
+	try {
+		COSBindingNode node(baseContext, base);
+		node.getLiveLeafs(objectName, objContexts);
+	}
+	catch (const CORBA::Exception&) {
+		objContexts.clear();
+	}
 }
 
 void ORBManager::getAllLiveObjectContexts(const std::string& baseContext, const std::string& objectName,
@@ -361,8 +366,10 @@ bool ORBManager::getRootContext(CosNaming::NamingContext_var& context) const
 	try {
 		
 		CORBA::Object_var obj = orb->resolve_initial_references("NameService");
+		if (!CORBA::is_nil(obj)) omniORB::setClientCallTimeout(obj, 1500);
 
 		context = CosNaming::NamingContext::_narrow(obj);		// Narrow the reference to a Context.
+		if (!CORBA::is_nil(context)) omniORB::setClientCallTimeout(context, 1500);
 
 		success = true;
 
@@ -407,6 +414,7 @@ bool ORBManager::getNamingContext(const std::string& context, CosNaming::NamingC
 		if (!getRootContext(rootContext)) return false;
 
 		contextBase = CosNaming::NamingContext::_narrow(rootContext->resolve(contextName));
+		if (!CORBA::is_nil(contextBase)) omniORB::setClientCallTimeout(contextBase, 1500);
 
 		success = true;
 	}
@@ -475,6 +483,7 @@ bool ORBManager::bindObjectReference(const std::string& objectFullPath, CORBA::O
 				errorBuf << "Error: ORBManager::bindObjectReference failed to narrow naming context." << std::endl;
 				return false;
 			}
+			omniORB::setClientCallTimeout(context, 1500);
 		}
 
 		// Now bind the object to the last context

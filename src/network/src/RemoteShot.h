@@ -7,6 +7,7 @@
 #include "TShotRefInterface.h"
 
 #include <sti/engine/ShotConfig.h>
+#include <sti/engine/SequenceAnalysis.h>
 #include <sti/utils/CachedValue.h>
 
 #include <memory>
@@ -25,7 +26,8 @@ class RemoteShot : public STI::Engine::Shot,
 public:
 
 	RemoteShot(const STI::Engine::ShotConfig& shotConfig, 
-                ::STI::TNetwork::TShotCallback_var shotCallback);
+                ::STI::TNetwork::TShotCallback_var shotCallback,
+                std::vector<Engine::SequenceAnalysis> declarations = {});
     ~RemoteShot();
 
     const STI::Engine::ShotConfig& getShotConfig() const;
@@ -41,6 +43,7 @@ private:
     
     bool refreshEvents();
 
+    std::vector<Engine::SequenceAnalysis> declarations;
     STI::Engine::ShotConfig shotConfig;
     std::shared_ptr<STI::Engine::RawEventGroup> rootEventGroup;
 

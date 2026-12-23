@@ -206,8 +206,7 @@ LocalDevice::LocalDevice(const std::string& name, const std::string& address, un
 	
 	localLogManager = std::make_shared<LocalLogManager>(this, localPersistenceManager, getLogMaxFileSizeBytes(config));
 
-	//Post-processing: one shared worker per device, dispatched off the PlayComplete
-	//notification (the same signal ResultTicketManager uses), never under jobMutex.
+	// One device-local pool handles all shot targets.
 	localPostProcessingManager = std::make_shared<LocalPostProcessingManager>(
 		getID(), deviceMessageDispatcher, localCollection, localPersistenceManager, &log());
 
@@ -235,8 +234,8 @@ void LocalDevice::activate()
 void LocalDevice::disable()
 {
 	if (localPostProcessingManager != 0) {
-		//Stop accepting/draining post-processing work before tearing down the
-		//scheduler and listeners; a long user callback cannot wedge shutdown.
+		// Stop admission and join the workers before tearing down scheduler
+		// and listeners. Running callbacks must cooperate with shutdown.
 		localPostProcessingManager->stop();
 	}
 
@@ -547,6 +546,19 @@ void LocalDevice::addTask(const std::shared_ptr<STI::Utils::Task>& task)
 	if (localTaskManager != 0) {
 		localTaskManager->addTask(task);
 	}
+}
+
+STI::Device::PostProcessingTargetBuilder LocalDevice::addPostProcessingSequenceTarget(
+    const std::string& name, SequenceProcessingFunction function, const std::string& description,
+    SequenceProgressFunction onEntry)
+{
+    return localPostProcessingManager->addPostProcessingSequenceTarget(
+        name, std::move(function), description, std::move(onEntry));
+}
+
+void LocalDevice::setPostProcessingWorkers(int n)
+{
+    localPostProcessingManager->setPostProcessingWorkers(n);
 }
 
 STI::Device::PostProcessingTargetBuilder LocalDevice::addPostProcessingTarget(const std::string& name,

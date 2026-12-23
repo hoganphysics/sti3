@@ -22,6 +22,24 @@ public:
     DeviceMessageReceiverPy(const std::shared_ptr<STI::Device::DeviceMessageReceiver>& receiver)
     : receiver(receiver) {}
     
+    void addAnalysisPreviewListener(const STI::Device::DeviceID& source, const std::string& name,
+        const std::function<void(const std::shared_ptr<STI::Device::AnalysisPreviewMessage>&)>& handler)
+    {
+        if (receiver) receiver->addListener<STI::Device::AnalysisPreviewMessage>(source, name, handler);
+    }
+
+    void addSequenceUpdateListener(const STI::Device::DeviceID& source, const std::string& name,
+        const std::function<void(const std::shared_ptr<STI::Device::SequenceAnalysisUpdateMessage>&)>& handler)
+    {
+        if (receiver) receiver->addListener<STI::Device::SequenceAnalysisUpdateMessage>(source, name, handler);
+    }
+
+    void addSequenceCompleteListener(const STI::Device::DeviceID& source, const std::string& name,
+        const std::function<void(const std::shared_ptr<STI::Device::SequencePostProcessingCompleteMessage>&)>& handler)
+    {
+        if (receiver) receiver->addListener<STI::Device::SequencePostProcessingCompleteMessage>(source, name, handler);
+    }
+
     void addRefreshListener(const STI::Device::DeviceID& sourceDeviceID, const std::string& listenerName, 
 		const std::function<void (const std::shared_ptr<STI::Device::RefreshDeviceMessage>&)>& handler)
     {

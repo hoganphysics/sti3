@@ -6,6 +6,7 @@
 #include <sti/utils/MetaData.h>
 
 #include "StackTrace.h"
+#include "SequenceAnalysisPy.h"
 #include "MixedValuePy.h"
 
 #include <stdexcept>
@@ -147,7 +148,7 @@ void STIPyGlobal::settag(const std::string& name, const STI::Engine::StackTrace&
 }
 
 void STIPyGlobal::postProcess(const STI::Engine::PostProcessTarget& target, const pybind11::object& options,
-                             const STI::Engine::StackTrace& stackTrace)
+                             const STI::Engine::StackTrace& stackTrace, const std::string& key)
 {
     std::unique_lock<std::mutex> shotLock(shotMutex);
 
@@ -178,7 +179,7 @@ void STIPyGlobal::postProcess(const STI::Engine::PostProcessTarget& target, cons
         }
     }
 
-    rootGroup->addPostProcessRequest(target, metaData, stackTrace);
+    rootGroup->addPostProcessRequest(target, metaData, stackTrace, key, STI::Python::shotOptions(options));
 }
 
 std::shared_ptr<STI::Engine::RawEventGroup> STIPyGlobal::group(const std::string& name)

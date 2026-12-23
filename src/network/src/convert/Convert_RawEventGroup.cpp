@@ -1,3 +1,4 @@
+#include "Convert_PostProcessing.h"
 #include "Convert_RawEventGroup.h"
 #include "Convert_ShotResult.h"
 #include "Convert_EventEngine.h"
@@ -42,6 +43,7 @@ template<>
 bool STI::Network::convert<PostProcessRequest, TPostProcessRequest>(
         const PostProcessRequest& request, TPostProcessRequest& tRequest)
 {
+    tRequest.identity = toWire(request.identity);
     tRequest.target.isAbstract = request.target().isAbstract();
     tRequest.target.name = convert<std::string, CORBA::String_member>(request.target().name());
     convert<RawEventTargetDevice, TRawEventTargetDevice>(request.target().device(), tRequest.target.device);
@@ -64,6 +66,7 @@ bool STI::Network::convert<TPostProcessRequest, PostProcessRequest>(
     convert<TStackFrameSeq, CompressedStackTrace>(tRequest.trace, trace);
 
     request = PostProcessRequest(target, options, trace);
+    request.identity = fromWire(tRequest.identity);
     return true;
 }
 

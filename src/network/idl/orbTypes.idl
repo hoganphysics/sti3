@@ -451,8 +451,18 @@ module TNetwork
 		string name;
 	};
 
+	struct TPostProcessIdentity
+	{
+		string requestId;
+		unsigned long ordinal;
+		string key;
+	};
+	enum TPostProcessAdmission { PostAccepted, PostDuplicate, PostRejected, PostUnreachable };
+	typedef sequence<TPostProcessAdmission> TPostProcessAdmissions;
+
 	struct TPostProcessRequest
 	{
+		TPostProcessIdentity identity;
 		TPostProcessTarget target;
 		TMixedValue options;
 		TStackFrameSeq trace;
@@ -567,6 +577,94 @@ module TNetwork
 
 
 
+	// V3 adds sequence analysis without changing any V2 record layout.
+	struct TAnalysisValue;
+	typedef sequence<TAnalysisValue> TAnalysisValues;
+	struct TAnalysisValue {
+		OctetSeq label;
+		unsigned short kind;
+		long long integerValue;
+		double realValue;
+		OctetSeq textValue;
+		TAnalysisValues children;
+	};
+    struct TAnalysisCursor {
+        string incarnation;
+        unsigned long long runOrder;
+    };
+    struct TAnalysisRoute {
+        TAnalysisCursor cursor;
+        TDeviceID target;
+        string diagnostic;
+    };
+    typedef sequence<TAnalysisRoute> TAnalysisRoutes;
+	struct TAdmissionV3 {
+		TPostProcessAdmission status;
+		boolean reserved;
+		string originalName;
+		TPostProcessIdentity identity;
+		TMixedValue options;
+		TAnalysisValue typedOptions;
+	};
+	struct TAnalysisRequest {
+		TDeviceID targetDevice;
+		string targetName;
+		string requestId;
+		boolean hasKey;
+		OctetSeq key;
+		TAnalysisValue options;
+		boolean collect;
+		string sourceName;
+	};
+    // Submission-time declarations are unresolved and have no request ID yet.
+    struct TSequenceDeclaration {
+        TPostProcessTarget target;
+        TAnalysisValue options;
+        boolean hasKey;
+        OctetSeq key;
+        boolean collect;
+        TPostProcessTarget source;
+        boolean hasWait;
+        double waitSeconds;
+    };
+    typedef sequence<TSequenceDeclaration> TSequenceDeclarations;
+
+	struct TProgressV3 {
+		TSequenceID seqid;
+		TSequenceIndex idx;
+		TShotIDTupleSeq shot;
+		unsigned short execution;
+		unsigned short saved;
+		unsigned long long finished;
+		boolean hasTotal;
+		unsigned long long total;
+	};
+	struct TMatchV3 {
+		string requestId;
+		boolean hasKey;
+		OctetSeq key;
+		string status;
+		string error;
+		TMixedValue options;
+		TAnalysisValue typedOptions;
+	};
+	typedef sequence<TMatchV3> TMatchesV3;
+	struct TRowV3 {
+		TSequenceIndex idx;
+		unsigned short execution;
+		unsigned short saved;
+		string reason;
+		string saveReason;
+		string missing;
+		TMatchesV3 matches;
+	};
+	typedef sequence<TRowV3> TRowsV3;
+	struct TFinalV3 {
+		TSequenceResult snapshot;
+		boolean canceled;
+		TRowsV3 rows;
+	};
+
 	interface TPersistenceManager;
 	
 
@@ -574,7 +672,7 @@ module TNetwork
 
 	enum TDeviceMessageType { MessageRefresh, MessageCollectionUpdate, MessageChannelUpdate, MessageChannelsRefresh,
 							MessageAttributeUpdate, MessageAttributesRefresh, MessageMonitorUpdate, MessageMonitorStatusUpdate, MessageTaskUpdate,
-							MessageEngineScheduler, MessageEngineStatus, MessageEngineParser, MessageEngineJobUpdate, MessagePostProcessingComplete, MessageUnknown };
+							MessageEngineScheduler, MessageEngineStatus, MessageEngineParser, MessageEngineJobUpdate, MessagePostProcessingComplete, MessageUnknown, MessageSequenceAnalysisUpdate, MessageAnalysisPreview };
 	typedef sequence<TDeviceMessageType> TDeviceMessageTypeSeq;
 
 	struct TAnyMessage
@@ -791,12 +889,42 @@ module TNetwork
 
 	enum TPostProcessingStatus { PostProcessingSuccess, PostProcessingFailed };
 
+	struct TSequenceAnalysisUpdateMessage
+    {
+        TDeviceMessage base;
+        TSequenceID seqid;
+        TDeviceID owner;
+        string requestId;
+        string targetName;
+        unsigned long long finished;
+        boolean hasTotal;
+        unsigned long long total;
+        string run;
+        string collection;
+        string analysis;
+        TMixedValue results;
+        string errorMessage;
+    };
+
+    struct TAnalysisPreviewMessage {
+        TDeviceMessage base;
+        TSequenceAnalysisUpdateMessage state;
+        TAnalysisRoute route;
+        boolean hasKey;
+        OctetSeq key;
+        boolean hasShot;
+        TShotID shot;
+        unsigned long ordinal;
+    };
+
 	struct TPostProcessingCompleteMessage
 	{
 		TDeviceMessage base;	//base class data
 
 		TShotID shotID;
 		string targetName;
+		TPostProcessIdentity identity;
+		TMixedValue options;
 		TPostProcessingStatus status;
 		TMixedValue results;		//MetaData carried as a single MixedValue; empty when Failed
 		string errorMessage;		//empty when Success

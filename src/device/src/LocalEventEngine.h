@@ -30,6 +30,7 @@
 #include "MessageGenerator.h"
 #include "utils/OrderedBufferMap.h"
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -46,6 +47,7 @@ class EventEngine;
 class EventEngineJob;
 class EventEngineDependencyTree;
 class LocalEventEngineScheduler;
+class EventEngineScheduler;
 class DeviceMessageDispatcher;
 class MasterTrigger;
 class TriggerCallback;
@@ -150,15 +152,12 @@ public:
 	//Non-owning; the scheduler outlives the engine it created.
 	void setScheduler(LocalEventEngineScheduler* sched) { scheduler = sched; }
 
-	//Move the resolved post-processing requests off this engine. Populated during
-	//parse (job owner only); consumed once when the shot's play completes. Clears
-	//the engine-side list so a later parse/reset starts empty.
-	std::vector<STI::Engine::PostProcessRequest> takeResolvedPostProcessRequests();
-
 private:
 
-	void parseDevice(const STI::Device::DeviceID& id, STI::Engine::EventEngineJob& job);
-	void cancelParse(const EngineJobID& jobID);
+	using TargetSchedulers = std::vector<std::shared_ptr<EventEngineScheduler>>;
+	void parseDevice(const STI::Device::DeviceID& id, STI::Engine::EventEngineJob& job, TargetSchedulers& targets,
+	                 const std::shared_ptr<struct ParseWithdrawal>& withdrawal);
+	static void settleTargets(const TargetSchedulers& targets, const EngineJobID& id, bool abort);
 	void cancelParseJob(STI::Engine::EventEngineJob& job);
 	void cancelPlayJob();
 	bool isPlayCancelled() const;
@@ -210,7 +209,7 @@ private:
 
 	void updateChannelValues(const RawEventVector& rawEvents);
 
-	void scheduleAllPlayJobs(const EngineJobID& jobID, const std::shared_ptr<Shot>& shot, const STI::Device::DeviceID& jobOwner);
+	void scheduleAllPlayJobs(const EngineJobID& jobID, const std::shared_ptr<Shot>& shot, const STI::Device::DeviceID& jobOwner, TargetSchedulers& targets);
 	bool waitForOwnedTargetsPlayReady(std::unique_lock<std::mutex>& playLock);
 	std::vector<STI::Device::DeviceID> pendingOwnedTargets(const std::map<STI::Device::DeviceID, STI::Engine::EngineState>& observedTargets) const;
 	std::vector<std::pair<STI::Device::DeviceID, std::shared_ptr<EventEngine>>> snapshotOwnedTargetEngines(const std::vector<STI::Device::DeviceID>& targets) const;
@@ -222,13 +221,12 @@ private:
 
 	void resetPlayThread();
 	void waitForPlayComplete();
-	void waitForPlayComplete(std::unique_lock<std::mutex>& playLock);
 	bool waitForPlayAll();
 	std::chrono::nanoseconds ownedTargetsPlayCompleteTimeout() const;
 
 	bool armTrigger(TriggerCallback& triggerCB);
 	bool waitForTriggerArm(const std::string& timeoutContext);
-	void waitForTrigger() const;
+	bool waitForTrigger() const;
 	void triggerOwnedDevices();
 
 	bool playDeviceEvents();
@@ -253,7 +251,7 @@ private:
 	bool appendPlayMessages(const std::vector<EnginePlayingMessage>& messages);
 	EnginePlayingMessage& addPlayMessage(std::vector<EnginePlayingMessage>& messages, const PlayingMessageType& type, const std::string& name);
 	void recordPlayCanceledMessage();
-	bool hasPlayMessage(const std::string& name) const;
+	bool hasPlayErrors() const;
 
 	STI::Device::DeviceMessageGrouper<STI::Device::EngineStateMessage> engineStateMessageGrouper;
 
@@ -313,6 +311,8 @@ private:
 
 	std::map<STI::Device::DeviceID, std::shared_ptr<EventEngine>> engines;
 
+	std::mutex playThreadMutex;
+	std::condition_variable playThreadCondition;
 	std::thread playThread;
 
 	std::chrono::milliseconds ownedDevicePlayReadyTimeout = DefaultOwnedDevicePlayReadyTimeout;
@@ -321,7 +321,8 @@ private:
 	std::chrono::milliseconds ownedDeviceMaxMeasurementGrace = DefaultOwnedDeviceMaxMeasurementGrace;
 	std::chrono::milliseconds ownedDeviceMeasurementPollInterval = DefaultOwnedDeviceMeasurementPollInterval;
 
-	bool cancelled;
+	std::atomic<bool> cancelled;
+	std::atomic<bool> playStopped{false};
 	bool isJobOwner;
 	bool activeParseJob = false;
 	bool activePlayJob = false;
@@ -337,7 +338,13 @@ private:
 
 	//parser
 	mutable std::mutex parseMutex;
-	mutable std::condition_variable parseCondition;
+	mutable std::condition_variable_any preparationCondition;
+
+	// Serialize parse and play startup with stop's state check.
+	std::mutex startupMutex;
+	// Sample before invoking job code without engine locks. stop() advances
+	// this under startupMutex so even a stale Running reply cannot start work.
+	std::atomic<unsigned long long> stopGeneration{0};
 
 	//play
 	mutable std::mutex playMutex;

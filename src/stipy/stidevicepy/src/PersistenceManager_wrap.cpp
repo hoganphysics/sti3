@@ -113,6 +113,16 @@ void init_PersistenceManager(py::module& m)
     py::class_<PersistenceManagerPy, std::shared_ptr<PersistenceManagerPy>>(m, "PersistenceManager")
         .def("findShot", &PersistenceManagerPy::findShot, py::arg("shotID"))
         .def("getParseResult", &PersistenceManagerPy::getParseResult, py::arg("parseID"))
+        .def("sequenceRetentionUsage", [](const PersistenceManagerPy& self) {
+            auto usage = self.sequenceRetentionUsage();
+            py::dict result;
+            result["pendingRuns"] = usage.pendingRuns;
+            result["retainedBytes"] = usage.retainedBytes;
+            result["rejectedRuns"] = usage.rejectedRuns;
+            result["maxRuns"] = usage.maxRuns;
+            result["maxBytes"] = usage.maxBytes;
+            return result;
+        })
         .def("getShotResult", &PersistenceManagerPy::getShotResult, py::arg("shotID"))
         .def("getSequenceResult", &PersistenceManagerPy::getSequenceResult, py::arg("sequenceID"))
         .def("getMeasurements", &PersistenceManagerPy::getMeasurements, py::arg("shotID"))

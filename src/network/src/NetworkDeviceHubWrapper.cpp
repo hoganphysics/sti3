@@ -5,6 +5,7 @@
 #include <sti/network/HubTrace.h>
 
 #include "NetworkDevice.h"
+#include "RemoteDeviceHub.h"
 #include "generated/orbTypes.h"
 #include "ORBManager.h"
 
@@ -20,8 +21,8 @@ using STI::Network::LocalHub;
 using STI::Network::NodeWalker;
 
 
-NetworkDeviceHubWrapper::NetworkDeviceHubWrapper(const std::shared_ptr<LocalDeviceHub>& hub)
-	: localHub(hub), deviceHubServantHolder(new STI::TNetwork::TDeviceHub_i(hub))
+NetworkDeviceHubWrapper::NetworkDeviceHubWrapper(const std::shared_ptr<LocalDeviceHub>& hub, bool transient)
+	: localHub(hub), deviceHubServantHolder(new STI::TNetwork::TDeviceHub_i(hub, transient))
 {
 	//The LocalHub might have (local) nodes and hubs already attached that must be wrapped.
 	//For all hubs currently stored by localHub, replace with NetworkDeviceHubWrapper (this is recursive)
@@ -120,6 +121,27 @@ bool NetworkDeviceHubWrapper::distribute(const STI::Device::DeviceID& id,
 		return localHub->distribute(id, node, trace, first);
 	}
 	return false;
+}
+
+bool NetworkDeviceHubWrapper::exchangeNodes(const std::shared_ptr<DeviceHub>& expected,
+	std::shared_ptr<RemoteDeviceHub> peer)
+{
+	auto& links = servant();
+	const auto id = peer->getID();
+	if (expected != peer && !links.install(id, expected, peer)) {
+		// A reciprocal add may have installed this same endpoint while our
+		// add was in flight. Never adopt a different incarnation by ID alone.
+		auto current = std::dynamic_pointer_cast<RemoteDeviceHub>(links.snapshot(id));
+		if (!current || !current->sameInstance(*peer)) return false;
+		peer = current;
+	}
+
+	if (links.snapshot(id) != peer || !peer->distributeNodes(getID()) ||
+		links.snapshot(id) != peer || !distributeNodes(id) || links.snapshot(id) != peer) {
+		return false;
+	}
+	peer->markExchanged();
+	return true;
 }
 
 bool NetworkDeviceHubWrapper::distributeNodes(const HubID& targetHub)

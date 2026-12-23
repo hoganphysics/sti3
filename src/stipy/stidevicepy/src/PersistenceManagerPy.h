@@ -21,6 +21,11 @@ public:
     PersistenceManagerPy(const std::shared_ptr<STI::Device::PersistenceManager>& manager);
     ~PersistenceManagerPy();
 
+    STI::Device::SequenceRetentionUsage sequenceRetentionUsage() const
+    {
+        return persistenceManager ? persistenceManager->sequenceRetentionUsage() : STI::Device::SequenceRetentionUsage{};
+    }
+
     bool findShot(const STI::Engine::ShotID& sid);
     std::shared_ptr<STI::Engine::ParseResult> getParseResult(const STI::Engine::ParseID& pid);
     std::shared_ptr<STI::Engine::ShotResult> getShotResult(const STI::Engine::ShotID& sid);

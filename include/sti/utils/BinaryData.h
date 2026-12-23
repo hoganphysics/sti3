@@ -1,7 +1,10 @@
 #ifndef STI_UTILS_BINARYDATA_H
 #define STI_UTILS_BINARYDATA_H
 
+#include <algorithm>
 #include <functional>
+#include <type_traits>
+#include <stdexcept>
 #include <typeinfo>
 #include <vector>
 #include <memory>
@@ -75,6 +78,9 @@ public:
     void retainStream(const std::shared_ptr<BinaryDataStream>& stream);
 
     bool materialize();
+
+    // Materialize any stream and copy the local elements with their original type.
+    std::shared_ptr<BinaryData> clone() const;
     bool transferTo(const std::shared_ptr<BinaryDataStreamTarget>& target);
 
 	template<class Archive>
@@ -95,6 +101,7 @@ private:
 
     std::function<void(void)> clearer;
     std::function<const std::type_info&(void)> getType;
+    void (*copyElements)(BinaryData&, const void*, size_t) = nullptr;
 };
 
 
@@ -161,6 +168,17 @@ void STI::Utils::BinaryData::assign(T*& data, size_t length, bool takeOwnership)
             T* tData = data;
             delete tData;
         }; 
+    }
+
+    // Preserve the allocation type even when the logical word size differs
+    // from sizeof(T), as it can for materialized byte streams.
+    if constexpr (std::is_default_constructible_v<T> && std::is_copy_assignable_v<T>) {
+        copyElements = [](BinaryData& target, const void* source, size_t bytes) {
+            if (bytes % sizeof(T)) throw std::runtime_error("Incomplete binary element");
+            const auto count = bytes / sizeof(T);
+            auto* dest = target.allocate<T>(std::max<size_t>(1, count));
+            std::copy_n(static_cast<const T*>(source), count, dest);
+        };
     }
 
     getType = [data]() -> const std::type_info&

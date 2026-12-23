@@ -18,13 +18,18 @@ namespace Network
 {
 
 
+class RemoteDeviceHub;
+
 //thin wrapper around LocalHub that also holds the TDeviceHub_i servant of the same Hub
 class NetworkDeviceHubWrapper : public STI::Network::Hub<STI::Device::DeviceID, STI::Device::Device>
 {
 public:
 
-	NetworkDeviceHubWrapper(const std::shared_ptr<LocalDeviceHub>& hub);
+	NetworkDeviceHubWrapper(const std::shared_ptr<LocalDeviceHub>& hub, bool transient = false);
+	STI::TNetwork::TDeviceHub_i& servant() { return *deviceHubServantHolder.get(); }
 	~NetworkDeviceHubWrapper();
+
+	bool exchangeNodes(const std::shared_ptr<DeviceHub>& expected, std::shared_ptr<RemoteDeviceHub> peer);
 
 	bool addNode(const STI::Device::DeviceID& id, const typename std::shared_ptr<STI::Device::Device>& node);
 	bool removeNode(const STI::Device::DeviceID& id);
@@ -32,6 +37,8 @@ public:
 
 	bool addHub(const HubID& id, const typename std::shared_ptr<Hub<STI::Device::DeviceID, STI::Device::Device>>& hub);
 	bool removeHub(const HubID& id);
+	const DeviceHub& localIdentity() const override { return *localHub; }
+	bool removeHubFrom(const DeviceHub& caller) override { return localHub->removeHubFrom(caller); }
 
 	bool refresh(const HubTrace& trace);
 

@@ -15,6 +15,7 @@
 #include <sti/utils/Configuration.h>
 
 #include <memory>
+#include "SequenceRetention.h"
 #include <mutex>
 
 
@@ -40,10 +41,17 @@ public:
         const std::shared_ptr<STI::Device::VersionManager>& versionManager);
     ~LocalPersistenceManager();
 
+    std::shared_ptr<STI::Engine::SequenceInputs> beginSequenceInputs(
+        STI::Engine::SequenceResult& result, const std::shared_ptr<PersistenceManager>& owner);
+    SequenceRetentionUsage sequenceRetentionUsage() const override;
+
     bool findShot(const STI::Engine::ShotID& sid);
 
     bool getParseResult(const STI::Engine::ParseID& pid, std::shared_ptr<STI::Engine::ParseResult>& parseResult);
     bool getShotResult(const STI::Engine::ShotID& sid, std::shared_ptr<STI::Engine::ShotResult>& result);
+    // Keep the displaced live plan alive until the caller releases its locks.
+    [[nodiscard]] std::shared_ptr<STI::Engine::SequenceResult> cacheFinalSequence(
+        const std::shared_ptr<const STI::Engine::SequenceResult>& result);
     bool getSequenceResult(const STI::Engine::SequenceID& id, std::shared_ptr<STI::Engine::SequenceResult>& sequenceResult);
 
     bool saveShot(const STI::Engine::ShotID& sid, const std::shared_ptr<STI::Engine::FullShotResult>& fullShotResult, bool isOwner);
@@ -99,6 +107,7 @@ public:
     bool makeLogPath(const STI::Utils::TimeStamp& timestamp, const DeviceID& deviceID, std::string& logPath);
 
 private:
+    std::shared_ptr<STI::Engine::SequenceRetention> retention;
     struct ImportRegistryState;
 
     void handleMessage(const std::shared_ptr<STI::Device::EngineSchedulerMessage>& mess);
@@ -133,7 +142,9 @@ private:
     std::shared_ptr<STI::Engine::ShotRepository> transientRepository;
 
     STI::Utils::OrderedBufferMap<STI::Engine::ShotID, std::shared_ptr<STI::Engine::FullShotResult>> resultBuffer;     //for temporary storage, before serializing to default repo or saving
+    std::mutex sequenceCacheMutex;
     STI::Utils::OrderedBufferMap<STI::Engine::SequenceID, std::shared_ptr<STI::Engine::SequenceResult>> sequenceBuffer;
+    STI::Utils::OrderedBufferMap<STI::Engine::SequenceID, std::shared_ptr<const STI::Engine::SequenceResult>> finalSequences;
 
     STI::Utils::SynchronizedMap<unsigned, DeviceID> delegatePriorities;
     STI::Utils::SynchronizedMap<DeviceID, std::shared_ptr<PersistenceManager>> delegates;

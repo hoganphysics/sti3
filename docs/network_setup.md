@@ -229,3 +229,62 @@ Useful signs:
 ---
 
 If desired, this can be turned into an automated validation tool for STI3 deployment checks.
+
+## Hub lifetime and restart recovery
+
+Ordinary hubs default to `HubLifetime::Persistent`. A generated callback
+hub can opt out of naming at construction. The lifetime stays fixed even
+if the persistence options change. Give each transient hub its own identity.
+The configuration-only transient constructor takes its identity from the
+first device even when the configuration specifies a shared hub name.
+
+```cpp
+using namespace STI::Network;
+NetworkDeviceHub equipment(config);
+NetworkDeviceHub client(nameServiceAddress, config, HubLifetime::Transient);
+```
+
+In Python, use `stipy.stidevicepy.HubLifetime.Transient` as the third
+argument to `NetworkDeviceHub(address, config, lifetime)`. Run
+`python examples/python/transient_hub.py` for a local example.
+STIPy and the updated Jupyter IPythonDevice select this automatically.
+
+The optional CORBA interface `TDeviceHubWithPolicy` inherits `TDeviceHub`.
+Its read-only `registrationPolicy` gives the lifetime and a UUID for the
+backing hub instance. Reconnecting the same local hub keeps its UUID even
+when a new CORBA wrapper is created. Rebuilding the hub with the same HubID
+generates a new UUID.
+A transient hub skips its own bindings, incoming scan and pruning. An
+updated publisher checks the connected reference before creating the
+reverse link under a peer, including configured targets and periodic rebind.
+A confirmed legacy peer retains persistent behavior. An offline target or
+failed policy query authorizes no new link. The five-second maintenance
+pass retries discovery and completes the initial reverse binding for a
+configured target once its policy allows publication. This also works with
+`SelfRebind=false`, which disables periodic renewal of successful bindings.
+Hub and naming calls use a 1.5-second per-call
+timeout. Several calls can occur in one pass.
+
+For automatic recovery, keep the target hub ID stable and its root
+registration enabled. Clients resolve that root again and redistribute
+devices when the reference or incarnation changes. If both hubs connect
+at once, they still exchange devices. A failed exchange is retried on
+a later maintenance pass and may resend an already delivered device.
+Clients can continue
+using a healthy connection during a naming outage. Obtain fresh device
+and manager handles from the surviving client after a restart. Jobs
+interrupted by a crash are not automatically replayed.
+
+Upgrade publishers and both client paths to prevent session entries.
+An old publisher may still create a reverse link under a transient ID,
+and an old client may retain a stale proxy after a server crash.
+An ID-only disconnect from a previous instance cannot identify the
+current peer. The maintenance pass checks reciprocity before dropping
+the peer. In-process disconnects check the underlying local hub instance
+on the receiving side and the original connection on the initiating side.
+An existing local connection takes precedence over a naming entry. A
+reciprocal registration for the same reference and incarnation keeps the
+local connection. A delayed registration from a different instance is rejected.
+A retiring local hub can drop its link without disconnecting its replacement.
+Existing naming records are left in place. Do not reuse
+an identity across simultaneous hubs or switch its lifetime in place.

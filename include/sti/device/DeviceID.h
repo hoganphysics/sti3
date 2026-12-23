@@ -98,6 +98,12 @@ private:
 
 
 
+inline bool sameAnalysisDevice(const DeviceID& a, const DeviceID& b)
+{
+    return !a.empty() && a.getName() == b.getName() && a.getAddress() == b.getAddress() &&
+        a.getModule() == b.getModule() && a.getTargetServerID() == b.getTargetServerID();
+}
+
 } //Device
 } //STI
 

@@ -66,7 +66,7 @@ jobs:
         run: >-
           conda run --no-capture-output -n sti3-build
           cmake -S . -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_BUILD_TYPE=${{ runner.os == 'Windows' && 'RelWithDebInfo' || 'Debug' }}
           -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
           -DCMAKE_INSTALL_PYTHONDIR=build/Lib/site-packages
 

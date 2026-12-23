@@ -18,6 +18,7 @@
 #include <sti/engine/EngineTriggerTarget.h>
 #include <sti/engine/FullShotResult.h>
 #include <sti/engine/Measurement.h>
+#include <sti/utils/Image.h>
 #include <sti/engine/ParsedDependencyTree.h>
 #include <sti/engine/ParseResult.h>
 #include <sti/engine/RawEventGroup.h>
@@ -28,8 +29,10 @@
 
 #include "EventEngineDependencyTree.h"
 #include "EventEngineParser.h"
-#include "LocalEventEngineJob.h"
+#include "LocalJobAttempt.h"
+#include "ParseWithdrawal.h"
 #include "LocalEventEngineScheduler.h"
+#include <sti/engine/SequenceResult.h>
 #include "LocalPersistenceManager.h"
 #include "LocalShot.h"
 #include "LocalTriggerCallback.h"
@@ -75,6 +78,60 @@ using STI::Engine::EventEngine;
 
 namespace {
 
+// Saving replaces binary values with file IDs and drains image buffers.
+// Copy only resident bytes, including borrowed camera buffers, without
+// materializing streams or invoking any Python code on the play thread.
+std::shared_ptr<STI::Utils::BinaryData> snapshotBytes(const std::shared_ptr<STI::Utils::BinaryData>& source)
+{
+	char* bytes = nullptr;
+	if (!source || !source->hasLocalData() || !source->getBytes(bytes)) return {};
+	auto copy = std::make_shared<STI::Utils::BinaryData>();
+	std::copy_n(bytes, source->bytes(), copy->allocate<char>(source->bytes()));
+	return copy;
+}
+
+STI::Utils::MixedValue snapshotValue(const STI::Utils::MixedValue& value)
+{
+	using namespace STI::Utils;
+	if (value.getType() == MixedValueType::Binary) return snapshotBytes(value.getBinary());
+	if (value.getType() == MixedValueType::Image) {
+		auto image = value.getImage();
+		std::shared_ptr<BinaryData> pixels;
+		if (!image || !image->getData(pixels)) return std::shared_ptr<Image>{};
+		auto copy = std::make_shared<Image>();
+		copy->setWidth(image->getWidth()).setHeight(image->getHeight());
+		copy->setImageData(snapshotBytes(pixels));
+		return copy;
+	}
+	if (value.getType() == MixedValueType::Vector) {
+		std::vector<MixedValue> items;
+		for (const auto& item : value.getVector()) items.push_back(snapshotValue(item));
+		MixedValue result;
+		result.setValue(items);
+		return result;
+	}
+	return value;
+}
+
+std::shared_ptr<ShotResult> snapshotMeasurements(const ShotResult& source)
+{
+	using namespace STI::Engine;
+	auto snapshot = std::make_shared<ShotResult>();
+	snapshot->sid = source.sid;
+	snapshot->measurements = std::make_shared<MeasurementMap>();
+	if (!source.measurements) return snapshot;
+	for (const auto& [device, measurements] : *source.measurements) {
+		auto& copies = (*snapshot->measurements)[device];
+		for (const auto& measurement : measurements) {
+			if (!measurement || !measurement->dataReady()) return {};
+			auto copy = std::make_shared<Measurement>(*measurement);
+			copy->setMeasurementResult(snapshotValue(measurement->data()));
+			copies.push_back(std::move(copy));
+		}
+	}
+	return snapshot;
+}
+
 bool isPlayState(STI::Engine::EngineState state)
 {
 	return state == STI::Engine::EngineState::PreparingPlay
@@ -94,19 +151,9 @@ bool mixedValueMatchesType(const STI::Utils::MixedValue& value, STI::Utils::Mixe
 	return expectedType == STI::Utils::MixedValueType::Any || value.isType(expectedType);
 }
 
-bool hasMessageNamed(const std::vector<EnginePlayingMessage>& messages, const std::string& name)
+ShotResultStatus shotStatusFromMessages(const std::vector<EnginePlayingMessage>& messages, bool cancelled, bool withdrawn)
 {
-	for (const auto& message : messages) {
-		if (message.getName() == name) {
-			return true;
-		}
-	}
-	return false;
-}
-
-ShotResultStatus shotStatusFromMessages(const std::vector<EnginePlayingMessage>& messages, bool cancelled)
-{
-	if (hasMessageNamed(messages, "Play canceled")) {
+	if (withdrawn) {
 		return ShotResultStatus::CanceledByUser;
 	}
 	if (cancelled) {
@@ -629,11 +676,17 @@ void LocalEventEngine::resolvePostProcessRequests(const std::shared_ptr<RawEvent
 		return;
 	}
 
+	std::uint32_t ordinal = 0;
 	for (auto& request : rawRequests) {
+		const auto position = ordinal++;
 		DeviceID resolvedID;
 		if (resolvePostProcessDevice(request.target().device(), resolvedID)) {
 			STI::Engine::PostProcessTarget resolvedTarget(RawEventTargetDevice(resolvedID), request.target().name());
-			resolvedPostProcessRequests.emplace_back(resolvedTarget, request.options(), request.trace());
+			auto& resolved = resolvedPostProcessRequests.emplace_back(resolvedTarget, request.options(), request.trace());
+			resolved.typedOptions = request.typedOptions;
+			resolved.identity = {"post/" + std::to_string(position), position, request.identity.key};
+            // Preserve the declaration for validation even if canonical lookup ignored the server.
+            resolved.identity.preview.target = request.target().device().deviceID();
 		}
 		else {
 			//Non-fatal: record separately and warn. Never touches missingTargets /
@@ -650,13 +703,6 @@ void LocalEventEngine::resolvePostProcessRequests(const std::shared_ptr<RawEvent
 			warning << "\n    " << target.device().name() << " :: " << target.name();
 		}
 	}
-}
-
-std::vector<STI::Engine::PostProcessRequest> LocalEventEngine::takeResolvedPostProcessRequests()
-{
-	std::vector<STI::Engine::PostProcessRequest> requests = std::move(resolvedPostProcessRequests);
-	resolvedPostProcessRequests.clear();   //moved-from vector is valid but unspecified
-	return requests;
 }
 
 void LocalEventEngine::appendMissingTargets(EnginePlayingMessage& message) const
@@ -744,19 +790,43 @@ std::shared_ptr<ParsedDependencyTree> LocalEventEngine::getParsedTree() const
 
 void LocalEventEngine::parse(STI::Engine::EventEngineJob& job)
 {
-	std::unique_lock<std::mutex> parseLock(parseMutex);		//parse function is not reentrant
+	const auto generation = stopGeneration.load();
+	const bool withdrawn = job.getStatus() == EngineJobStatus::Canceled;
+	const auto owner = job.getJobOwner();
+	const auto pid = job.getJobID().pid;
+	const auto missing = job.getMissingTargetIDs();
+	const auto& discoveryMessages = job.getParsingMessages();
 
+	std::unique_lock<std::mutex> parseLock(parseMutex);
 	clear();
 
-	isJobOwner = (job.getJobOwner() == localDeviceID);
-
-	lastParseID = job.getJobID().pid;
+	isJobOwner = (owner == localDeviceID);
+	lastParseID = pid;
 	lastParseResult->pid = lastParseID;
-	lastParseResult->jobOwner = job.getJobOwner();
+	lastParseResult->jobOwner = owner;
 	lastParseResult->stackTraceResult = std::make_shared<StackTraceResult>(lastParseID);
-	missingTargets = job.getMissingTargetIDs();
+	missingTargets = missing;
 
-	if (!setState(EngineState::Parsing)) {
+	// clear() resets cancelled. A concurrent stop either changed the
+	// generation or will see Parsing after we release startupMutex.
+	std::unique_lock startupLock(startupMutex);
+	if (withdrawn || generation != stopGeneration.load()) {
+		startupLock.unlock();
+		cancelled = true;
+		auto& messages = lastParseResult->messages;
+		messages = discoveryMessages;
+		if (EngineParsingMessageCount(messages).errorCount == 0) {
+			parser.addParsingError("Parsing Aborted") << "Canceled before parsing started.";
+			auto aborted = parser.getParsingMessages();
+			messages.insert(messages.end(), aborted.begin(), aborted.end());
+			parseLock.unlock();
+			job.addMessages(aborted);
+		}
+		return;
+	}
+	const bool started = setState(EngineState::Parsing);
+	startupLock.unlock();
+	if (!started) {
 		parser.addParsingError("Bad engine state")
 			<< "Parsing aborted: The EventEngine was not able to change its state to Parsing. "
 			<< "EngineState: " << print(getState());
@@ -844,12 +914,14 @@ void LocalEventEngine::parse(STI::Engine::EventEngineJob& job)
     localSubtree->sortTree(orderedDependents);
 
 	//Parse all devices in order, based on dependency tree.
+	TargetSchedulers targets;
+	auto withdrawal = std::make_shared<ParseWithdrawal>();
 	int dependencyCount;
 	auto nextID = orderedDependents.begin();
 	activeParseJobID = job.getJobID();
 	activeParseJob = true;
 
-	while (isState(EngineState::Parsing) && nextID != orderedDependents.end()) {
+	while (!withdrawal->source.stop_requested() && isState(EngineState::Parsing) && nextID != orderedDependents.end()) {
 
 		std::string devName = nextID->getName();
 
@@ -862,24 +934,36 @@ void LocalEventEngine::parse(STI::Engine::EventEngineJob& job)
 		}
 
 		if (dependencyCount == 0) {
-			parseDevice(*nextID, job);
+			parseDevice(*nextID, job, targets, withdrawal);
 			++nextID;
 		}
 		else {
-			parseCondition.wait(parseLock);
+			preparationCondition.wait(parseLock, withdrawal->source.get_token(), [&] {
+				int remaining;
+				return !isState(EngineState::Parsing) ||
+				       !localSubtree->getDependentNodeCount(*nextID, remaining) || remaining == 0;
+			});
 		}
 	}
 
-	//Note that ownedTargets is only modified during the previous while loop,
-	//so from now on it is a static list of the owned devices of this device.
-
-	//Wait for all owned target devices to reach Parsed state
-	if (ownedTargets.size() > 0) {
-		// This device is a server; wait for owned devices to send Parsed messages.
-		// When an owned device finishes parsing, it sends this device a message and will be added to parsedOwnedTargets
-		while (isState(EngineState::Parsing) && parsedOwnedTargets.size() != ownedTargets.size()) {
-			parseCondition.wait(parseLock);
-		}
+	// A local target withdrawn before assignment cannot send ParseComplete.
+	// The same stop state interrupts both waits, including withdrawal that
+	// happened before the parent started waiting.
+	preparationCondition.wait(parseLock, withdrawal->source.get_token(), [&] {
+		return !isState(EngineState::Parsing) || parsedOwnedTargets.size() == ownedTargets.size();
+	});
+	// A successful message can arrive before its sender returns from
+	// dispatch. Keep withdrawal live until each local scheduler commits
+	// the terminal status, even if its history is evicted immediately.
+	activeParseJob = false;
+	if (pid.shotType == ShotType::SequenceEntry && !targets.empty() &&
+	    isState(EngineState::Parsing) && !withdrawal->source.stop_requested()) {
+		parseLock.unlock();
+		settleTargets(targets, activeParseJobID, false);
+		parseLock.lock();
+	}
+	if (withdrawal->source.stop_requested() && EngineParsingMessageCount(parsingMessages).errorCount == 0) {
+		parser.addParsingError("Parsing Aborted") << "A local target parse was withdrawn.";
 	}
 
 	// Check that owned devices are Parsed
@@ -939,9 +1023,16 @@ void LocalEventEngine::parse(STI::Engine::EventEngineJob& job)
 	job.getEngine(jobEngine);
 	parseCompleteMessage->setEngine(jobEngine);
 
+	parseLock.unlock();
+	if (cancelled) {
+		settleTargets(targets, parseCompleteMessage->jobID, true);
+		// Deliver the actual failure through ParseComplete. A stop signal
+		// could overtake that message and hide its diagnostic.
+		if (auto local = dynamic_cast<LocalEventEngineJob*>(&job)) {
+			local->parentParseWait.reset();
+		}
+	}
 	sendMessage(parseCompleteMessage);
-
-	activeParseJob = false;
 }
 
 void LocalEventEngine::cancelParseJob(STI::Engine::EventEngineJob& job)
@@ -950,7 +1041,6 @@ void LocalEventEngine::cancelParseJob(STI::Engine::EventEngineJob& job)
 	setState(EngineState::Error);
 	job.markCancelled();
 	cancelled = true;
-	cancelParse(job.getJobID());
 }
 
 void LocalEventEngine::cancelPlayJob()
@@ -965,32 +1055,45 @@ bool LocalEventEngine::isPlayCancelled() const
 	return cancelled;
 }
 
-void LocalEventEngine::cancelParse(const EngineJobID& jobID)
+void LocalEventEngine::settleTargets(const TargetSchedulers& targets, const EngineJobID& id, bool abort)
 {
-	std::shared_ptr<STI::Device::Device> device;
-	std::shared_ptr<EventEngineScheduler> scheduler;
-
-	// ownedTargets contains all deviceIDs that this device sent a parse job
-	for (auto& id : ownedTargets) {
-		if (deviceCollection->get(id, device) && device != 0 && device->getEngineScheduler(scheduler)) {
-			scheduler->cancelJob(jobID);
+	// Keep the schedulers that accepted work, even if the device leaves the
+	// collection. Request every stop before waiting for any one worker.
+	const bool parsing = id.type == EventEngineJobType::Parse;
+	const bool sequence = id.pid.shotType == ShotType::SequenceEntry;
+	if (abort) {
+		for (const auto& target : targets) {
+			if (parsing || (sequence && std::dynamic_pointer_cast<LocalEventEngineScheduler>(target))) {
+				target->cancelJob(id);
+			}
 		}
-	}	
+	}
+	// Remote devices still use the bounded message protocol. Each local
+	// worker drains its own children before acknowledging its parent.
+	if (sequence) {
+		for (const auto& target : targets) {
+			if (auto local = std::dynamic_pointer_cast<LocalEventEngineScheduler>(target)) {
+				local->waitForSettlement(id);
+			}
+		}
+	}
 }
 
-void LocalEventEngine::parseDevice(const STI::Device::DeviceID& id, STI::Engine::EventEngineJob& job)
+void LocalEventEngine::parseDevice(const STI::Device::DeviceID& id, STI::Engine::EventEngineJob& job, TargetSchedulers& targets,
+                                   const std::shared_ptr<ParseWithdrawal>& withdrawal)
 {
 	if (id == localDeviceID) {
 		//Parse local
 		if (!parser.parse( getTargetEventGroup(localDeviceID), synchedEvents, lastParseID )) {
-			//parse failed
+			if (auto local = dynamic_cast<LocalEventEngineJob*>(&job))
+				local->recordParseErrors(parser.getParsingMessages());
 			setState(EngineState::Error);
 		}
 
 		mergePartnerEvents(parser.partnerEvents);
 
 		localSubtree->removeNode(localDeviceID);
-		parseCondition.notify_all();
+		preparationCondition.notify_all();
 	}
 	else if (isActingServerForDevice(id)) {
 		//Start parse job on remote device
@@ -1001,7 +1104,7 @@ void LocalEventEngine::parseDevice(const STI::Device::DeviceID& id, STI::Engine:
 		if (it == eventsByTarget.end() || it->second->eventsEmpty() ) {
 			//no events for this device; skip this id
 			localSubtree->removeNode(id);
-			parseCondition.notify_all();
+			preparationCondition.notify_all();
 			return;
 		}
 
@@ -1014,12 +1117,19 @@ void LocalEventEngine::parseDevice(const STI::Device::DeviceID& id, STI::Engine:
 			auto shot = scheduler->createShot(jshot->getShotConfig(), it->second);
 
 			auto newJob = std::make_shared<LocalEventEngineJob>(job.getJobID().pid, shot, job.getJobOwner());
+			if (lastParseID.shotType == ShotType::SequenceEntry &&
+			    std::dynamic_pointer_cast<LocalEventEngineScheduler>(scheduler)) {
+				newJob->parentParseWait = withdrawal;
+				if (auto local = dynamic_cast<LocalEventEngineJob*>(&job))
+					newJob->attempt = local->attempt;
+			}
 			newJob->setDependencies(dependencyTree);
 			newJob->setMissingTargets(job.getMissingTargetIDs());
 
 			job.attachSubjob(newJob);	//needed to keep shot reference alive
 
 			scheduler->addJob(newJob);
+			targets.push_back(scheduler);
 			ownedTargets.push_back(id);
 		}
 		else {
@@ -1035,7 +1145,7 @@ void LocalEventEngine::parseDevice(const STI::Device::DeviceID& id, STI::Engine:
 			}
 			missingTargets.insert(id);
 			localSubtree->removeNode(id);
-			parseCondition.notify_all();
+			preparationCondition.notify_all();
 		}
 	}
 	else {
@@ -1043,7 +1153,7 @@ void LocalEventEngine::parseDevice(const STI::Device::DeviceID& id, STI::Engine:
 		//Remove id from local dependency tree
 
 		localSubtree->removeNode(id);
-		parseCondition.notify_all();	//wake up event transfer loop
+		preparationCondition.notify_all();	//wake up event transfer loop
 	}
 }
 
@@ -1070,7 +1180,7 @@ void LocalEventEngine::handleParseMessage(const std::shared_ptr<EngineSchedulerM
 
 	//only add engine if it is owned by this device
 	if (it != ownedTargets.end()) {
-		parsedOwnedTargets[message->originalSourceID()] = message->engineState;
+		if (!parsedOwnedTargets.emplace(message->originalSourceID(), message->engineState).second) return;
 		
 		if (remoteEngine != 0) {
 			engines[remoteEngine->getDeviceID()] = remoteEngine;
@@ -1102,7 +1212,7 @@ void LocalEventEngine::handleParseMessage(const std::shared_ptr<EngineSchedulerM
 	//reduce dependency count in localSubtree
 	localSubtree->removeNode(message->originalSourceID());
 
-	parseCondition.notify_all();	//wake up event transfer loop
+	preparationCondition.notify_all();	//wake up event transfer loop
 }
 
 void LocalEventEngine::handlePlayReadyMessage(const std::shared_ptr<EngineSchedulerMessage>& message)
@@ -1155,7 +1265,7 @@ void LocalEventEngine::handlePlayReadyMessage(const std::shared_ptr<EngineSchedu
 		}
 	}
 
-	playCondition.notify_all();
+	preparationCondition.notify_all();
 }
 
 void LocalEventEngine::handlePlayCompleteMessage(const std::shared_ptr<EngineSchedulerMessage>& message)
@@ -1195,11 +1305,17 @@ void LocalEventEngine::handlePlayCompleteMessage(const std::shared_ptr<EngineSch
 	//only add if it is owned by this device
 	if (it != ownedTargets.end()) {
 		playedOwnedTargets[sourceID] = message->engineState;
-		if (activePlayJobPtr != nullptr) {
+		// Record target errors before stopping so the owner does not
+		// manufacture a user cancellation or lose the error upstream.
+		const bool failed = hasErrorMessages(message->playMessages);
+		if (failed) {
+			appendPlayMessages(message->playMessages);
+		}
+		else if (activePlayJobPtr) {
 			activePlayJobPtr->addPlayMessages(message->playMessages);
 		}
-		EnginePlayingMessageCount messageCount(message->playMessages);
-		if (messageCount.errorCount > 0) {
+		if (failed) {
+			playLock.unlock();
 			stop();
 		}
 	}
@@ -1310,13 +1426,23 @@ bool LocalEventEngine::waitForOwnedTargetsPlayReady(std::unique_lock<std::mutex>
 
 	const auto deadline = std::chrono::steady_clock::now() + ownedDevicePlayReadyTimeout;
 
-	while (!cancelled
-		&& isState(EngineState::PreparingPlay)
-		&& playReadyOwnedTargets.size() != ownedTargets.size()) {
-		if (playCondition.wait_until(playLock, deadline) == std::cv_status::timeout) {
-			break;
-		}
-	}
+	// A local target can be withdrawn before it ever sends PlayReady.
+	// The token also covers withdrawal before this wait starts.
+	std::stop_token withdrawal;
+	if (auto local = dynamic_cast<LocalEventEngineJob*>(activePlayJobPtr); local && local->attempt)
+		withdrawal = local->attempt->playWithdrawal.get_token();
+	preparationCondition.wait_until(playLock, withdrawal, deadline, [&] {
+		return cancelled || !isState(EngineState::PreparingPlay)
+			|| playReadyOwnedTargets.size() == ownedTargets.size();
+	});
+	auto withdrawn = [&] {
+		if (!withdrawal.stop_requested()) return false;
+		addPlayMessage(playReadyMessages, PlayingMessageType::Error, "Play canceled")
+			<< "Local playback withdrawn before PlayReady.";
+		cancelled = true;
+		return true;
+	};
+	if (withdrawn()) return false;
 
 	if (playReadyOwnedTargets.size() == ownedTargets.size()) {
 		return true;
@@ -1332,6 +1458,7 @@ bool LocalEventEngine::waitForOwnedTargetsPlayReady(std::unique_lock<std::mutex>
 	playLock.unlock();
 	auto targetStates = queryOwnedTargetStates(targetEngines);
 	playLock.lock();
+	if (withdrawn()) return false;
 
 	if (playReadyOwnedTargets.size() != ownedTargets.size()
 		&& !cancelled
@@ -1344,7 +1471,7 @@ bool LocalEventEngine::waitForOwnedTargetsPlayReady(std::unique_lock<std::mutex>
 	return playReadyOwnedTargets.size() == ownedTargets.size();
 }
 
-void LocalEventEngine::scheduleAllPlayJobs(const EngineJobID& jobID, const std::shared_ptr<Shot>& shot, const DeviceID& jobOwner)
+void LocalEventEngine::scheduleAllPlayJobs(const EngineJobID& jobID, const std::shared_ptr<Shot>& shot, const DeviceID& jobOwner, TargetSchedulers& targets)
 {
 	if (ownedTargets.size() == 0) {
 		return;
@@ -1359,7 +1486,12 @@ void LocalEventEngine::scheduleAllPlayJobs(const EngineJobID& jobID, const std::
 		if (deviceCollection->get(id, device) && device != 0 && device->getEngineScheduler(scheduler)) {
 
 			auto newJob = std::make_shared<LocalEventEngineJob>(jobID, shot, jobOwner);
+			if (newJob->attempt && std::dynamic_pointer_cast<LocalEventEngineScheduler>(scheduler)) {
+				if (auto local = dynamic_cast<LocalEventEngineJob*>(activePlayJobPtr))
+					newJob->attempt = local->attempt;
+			}
 			scheduler->addJob(newJob);
+			targets.push_back(scheduler);
 		}
 		else {
 			//Error: Could not contact device to play
@@ -1389,13 +1521,30 @@ void LocalEventEngine::play(EventEngineJob& job)
 
 	std::shared_ptr<TriggerCallback> localMasterTriggerCB;
 	EnginePlayingMessageCount playReadyCount;
+	TargetSchedulers targets;
 	bool isJobOwnerLocal = false;
 	std::vector<std::pair<DeviceID, EngineState>> invalidTargets;
 	bool ownedTargetsReadyForPlay = validateOwnedTargetsReadyForPlay(invalidTargets);
+	const auto generation = stopGeneration.load();
+	const bool withdrawn = job.getStatus() == EngineJobStatus::Canceled;
 
 	{
 		std::unique_lock<std::mutex> playLock(playMutex);
+		std::unique_lock startupLock(startupMutex);
+		if (withdrawn || generation != stopGeneration.load()) {
+			startupLock.unlock();
+			playLock.unlock();
+			// Only this early exit proves cancellation before preparation.
+			// Later failures can also leave the job in the Canceled state.
+			if (scheduler && jobID.sid.parseID.shotType == ShotType::SequenceEntry &&
+				job.getJobOwner() == localDeviceID) {
+				scheduler->recordSequenceSave(jobID.sid, {SequenceExecution::Canceled,
+					SequenceSave::NotAttempted, "Playback canceled before preparation", "No shot save attempted"});
+			}
+			return;
+		}
 		cancelled = false;
+		playStopped = false;
 		playReadyMessages.clear();
 		localPlayMessages.clear();
 		localPlayMsgCounter.clearCounts();
@@ -1413,10 +1562,13 @@ void LocalEventEngine::play(EventEngineJob& job)
 			auto& message = addPlayMessage(playReadyMessages, PlayingMessageType::Error, "Cannot Play Abstract Shot")
 				 << "The parsed shot is abstract and cannot be played.";
 			appendMissingTargets(message);
-			job.addPlayMessages(playReadyMessages);
-			job.markCancelled();
 			cancelled = true;
 			setState(EngineState::Error);
+			startupLock.unlock();
+			auto messages = playReadyMessages;
+			playLock.unlock();
+			job.addPlayMessages(messages);
+			job.markCancelled();
 			return;
 		}
 
@@ -1434,14 +1586,15 @@ void LocalEventEngine::play(EventEngineJob& job)
 		if (!cancelled && !setState(EngineState::PreparingPlay)) {
 			addPlayMessage(playReadyMessages, PlayingMessageType::Error, "Bad engine state")
 				<< "[LocalEventEngine:" << localDeviceID.getID()
-				<< "] play cancel: failed to enter PreparingPlay (state=" << print(getState())
-				<< ", sid=" << job.getJobID().sid.print() << ")\n";
+				<< "] play cancel: failed to enter PreparingPlay (state=" << print(stateMachine.getState())
+				<< ", sid=" << jobID.sid.print() << ")\n";
 			cancelled = true;
 		}
 
 		activePlayJobID = jobID;
 		activePlayJob = true;
 		activePlayJobPtr = &job;
+		startupLock.unlock();
 
 		playReadyOwnedTargets.clear();
 		playedOwnedTargets.clear();
@@ -1471,7 +1624,7 @@ void LocalEventEngine::play(EventEngineJob& job)
 		}
 
 		if (!cancelled) {
-			scheduleAllPlayJobs(jobID, shot, job.getJobOwner());
+			scheduleAllPlayJobs(jobID, shot, job.getJobOwner(), targets);
 		}
 
 		//Wait for all owned target devices to reach PlayReady state
@@ -1503,13 +1656,16 @@ void LocalEventEngine::play(EventEngineJob& job)
 			cancelled = true;
 		}
 
-		// Setup trigger
-		if (!cancelled) {
-			masterTrigger = std::make_shared<MasterTrigger>(triggerDeviceID);
-			masterTrigger->arm(ownedTargets);
+		// Publish the trigger under the same lock used by stop().
+		{
+			std::lock_guard startup(startupMutex);
+			if (!cancelled && isState(EngineState::PlayReady)) {
+				masterTrigger = std::make_shared<MasterTrigger>(triggerDeviceID);
+				masterTrigger->arm(ownedTargets);
 
-			if (isJobOwner || ownedTargets.size() > 0) {
-				masterTriggerCB = std::make_shared<LocalTriggerCallback>(masterTrigger.get());
+				if (isJobOwner || ownedTargets.size() > 0) {
+					masterTriggerCB = std::make_shared<LocalTriggerCallback>(masterTrigger.get());
+				}
 			}
 		}
 
@@ -1559,31 +1715,119 @@ void LocalEventEngine::play(EventEngineJob& job)
 
 	waitForPlayComplete();	//so job doesn't finish until play finishes or is aborted
 
-	//save shot result
+	settleTargets(targets, jobID, cancelled);
+
+	// Late completion messages can still arrive after a stop or timeout.
+	// Use one snapshot for the owner save and upstream report.
+	std::vector<EnginePlayingMessage> readyMessages, completedMessages;
+	{
+		std::scoped_lock lock(playMutex, playMessageMutex);
+		readyMessages = playReadyMessages;
+		completedMessages = localPlayMessages;
+	}
+
+	// Report the owner save independently of XML updates and the play job status.
+	std::shared_ptr<ShotResult> analysisShot;
+	SequenceOutcome outcome;
+	outcome.saveReason = "Shot result unavailable";
 	std::shared_ptr<FullShotResult> cachedShot;
 	if (resultBuffer.get(jobID.sid, cachedShot) && cachedShot != 0) {
 		if (cachedShot->shotResult != 0) {
 			cachedShot->shotResult->jobOwner = job.getJobOwner();
 			std::vector<EnginePlayingMessage> mergedMessages;
-			mergedMessages.reserve(playReadyMessages.size() + localPlayMessages.size());
-			mergedMessages.insert(mergedMessages.end(), playReadyMessages.begin(), playReadyMessages.end());
-			mergedMessages.insert(mergedMessages.end(), localPlayMessages.begin(), localPlayMessages.end());
+			mergedMessages.reserve(readyMessages.size() + completedMessages.size());
+			mergedMessages.insert(mergedMessages.end(), readyMessages.begin(), readyMessages.end());
+			mergedMessages.insert(mergedMessages.end(), completedMessages.begin(), completedMessages.end());
 			cachedShot->shotResult->messages = std::move(mergedMessages);
-			cachedShot->shotResult->status = shotStatusFromMessages(cachedShot->shotResult->messages, isPlayCancelled());
+			// A device can use any diagnostic label. Only an actual stop or
+			// withdrawal can cancel playback. Local descendants share first cause.
+			bool withdrawn = playStopped;
+			if (auto local = dynamic_cast<LocalEventEngineJob*>(&job); local && local->attempt) {
+				using Cause = LocalEventEngineJob::Attempt::Cause;
+				auto cause = local->attempt->decision().cause;
+				if (cause != Cause::Pending) withdrawn = cause == Cause::Withdrawal;
+			}
+			cachedShot->shotResult->status = shotStatusFromMessages(
+				cachedShot->shotResult->messages, isPlayCancelled(), withdrawn);
+			auto status = cachedShot->shotResult->status;
+			if (status == ShotResultStatus::Success) {
+				outcome.execution = SequenceExecution::Completed;
+			}
+			else {
+				outcome.execution = status == ShotResultStatus::CanceledByUser
+					? SequenceExecution::Canceled : SequenceExecution::PlayFailed;
+				outcome.reason = ShotResultStatusToString(status);
+			}
+			if (isJobOwner && scheduler && !resolvedPostProcessRequests.empty() &&
+				scheduler->needsLocalSnapshot(resolvedPostProcessRequests)) {
+				try {
+					analysisShot = snapshotMeasurements(*cachedShot->shotResult);
+				} catch (const std::bad_alloc&) {
+					// Continue saving. Admission reports missing local input.
+					analysisShot.reset();
+				}
+			}
 		}
-		
-		if (persistenceManager != 0 && persistenceManager->saveShot(jobID.sid, cachedShot, isJobOwner)) {
-			//successfully saved; remove from buffer
-			// resultBuffer.remove(jobID.sid);
+		if (jobID.sid.parseID.shotType != ShotType::SequenceEntry) {
+			if (persistenceManager) persistenceManager->saveShot(jobID.sid, cachedShot, isJobOwner);
+		}
+		else if (persistenceManager) {
+			outcome.save = SequenceSave::Failed;
+			outcome.saveReason = "Shot save failed";
+			try {
+				if (persistenceManager->saveShot(jobID.sid, cachedShot, isJobOwner)) {
+					// Only the owner writes the aggregate record.
+					if (isJobOwner && (!cachedShot->shotResult || cachedShot->shotResult->shotResultRecord.isPartialRecord())) {
+						outcome.save = SequenceSave::Partial;
+						outcome.saveReason = "Incomplete device record";
+					}
+					else {
+						outcome.save = SequenceSave::Saved;
+						outcome.saveReason.clear();
+					}
+				}
+			}
+			catch (const std::exception& error) {
+				outcome.saveReason = error.what();
+			}
+			catch (...) {
+				outcome.saveReason = "Shot save threw an unknown exception";
+			}
+		}
+		else {
+			outcome.saveReason = "No persistence manager";
 		}
 	}
+	// Local children have drained before the owner reaches this point.
+	// Keep their storage failures separate from play and owner write errors.
+	if (auto local = dynamic_cast<LocalEventEngineJob*>(&job); local && local->attempt) {
+		if (!isJobOwner && outcome.save != SequenceSave::Saved) {
+			local->attempt->recordTargetSaveFailure(localDeviceID.getID() + ": " + outcome.saveReason);
+		}
+		else if (isJobOwner && (outcome.save == SequenceSave::Saved || outcome.save == SequenceSave::Partial)) {
+			auto failure = local->attempt->targetSaveFailure();
+			if (!failure.empty()) {
+				outcome.save = SequenceSave::Partial;
+				outcome.saveReason = "Target save failed on " + failure;
+			}
+		}
+	}
+	if (isJobOwner && scheduler && jobID.sid.parseID.shotType == ShotType::SequenceEntry) {
+		scheduler->recordSequenceSave(jobID.sid, outcome);
+	}
 
-	//Tree-routed post-processing dispatch. The job owner's engine holds the resolved
-	//side-list (parse stashed it here) and the shot result is now persisted, so deliver
-	//each request along the dependency tree. Thin: each requestPostProcessing enqueues
-	//and returns; the analysis runs asynchronously on the target's worker thread.
+	// A parse can be played repeatedly. Keep its declarations until reset and
+	// scope each dispatch to the ShotID of this play.
 	if (isJobOwner && scheduler != nullptr && !resolvedPostProcessRequests.empty()) {
-		scheduler->distributePostProcessing(takeResolvedPostProcessRequests(), dependencyTree,
+		auto requests = resolvedPostProcessRequests;
+		// Preserve additional devices collected during save without replacing
+		// the owner's pre-save measurements. Only admitted work pins the copy.
+		if (analysisShot && cachedShot && cachedShot->shotResult && cachedShot->shotResult->measurements) {
+			for (const auto& [device, values] : *cachedShot->shotResult->measurements)
+				analysisShot->measurements->try_emplace(device, values);
+		}
+		for (auto& request : requests) request.identity.localShot = analysisShot;
+		scheduler->distributePostProcessing(requests, dependencyTree,
 											jobID.sid, job.getJobOwner());
 	}
 
@@ -1593,7 +1837,7 @@ void LocalEventEngine::play(EventEngineJob& job)
 	playCompleteMessage->jobID.sid = job.getJobID().sid;
 	playCompleteMessage->jobID.type = job.getJobID().type;
 	playCompleteMessage->engineState = getState();
-	playCompleteMessage->playMessages = localPlayMessages;
+	playCompleteMessage->playMessages = std::move(completedMessages);
 
 	sendMessage(playCompleteMessage);
 
@@ -1611,27 +1855,24 @@ void LocalEventEngine::play(EventEngineJob& job)
 }
 
 
-void LocalEventEngine::waitForPlayComplete(std::unique_lock<std::mutex>& playLock)
-{
-	while (isState(EngineState::PlayReady) || isState(EngineState::PreparingPlay) ||
-		   isState(EngineState::WaitingForTrigger) || isState(EngineState::Playing)) {
-		playCondition.wait(playLock);
-	}
-	// resetPlayThread();	//calls thread::join on playThread
-}
-
 void LocalEventEngine::waitForPlayComplete()
 {
-	std::unique_lock<std::mutex> playLock(playMutex);
-	waitForPlayComplete(playLock);
+	// A partner can launch playback from another thread. Stop may return the
+	// engine to Parsed while playShot is still draining measurements.
+	std::unique_lock lock(playThreadMutex);
+	playThreadCondition.wait(lock, [this] {
+		return playThread.joinable() || !isPlayState(stateMachine.getState());
+	});
+	auto worker = std::move(playThread);
+	lock.unlock();
+	if (worker.joinable()) worker.join();
 }
 
 
 void LocalEventEngine::play(const EngineJobID& jobID, const std::shared_ptr<TriggerCallback>& triggerCB, bool debug)
 {
-	localPlayMessages.clear();
-	localPlayMsgCounter.clearCounts();
-
+	// play(EventEngineJob&) reset these messages before preparation. A stop
+	// between PlayReady and this call may already have recorded cancellation.
 	if (!isState(EngineState::PlayReady)) {
 		std::vector<EnginePlayingMessage> errors;
 		addPlayMessage(errors, PlayingMessageType::Error, "Play called while not PlayReady")
@@ -1720,7 +1961,7 @@ void LocalEventEngine::play(const EngineJobID& jobID, const std::shared_ptr<Trig
 		}
 	}
 
-	if (localPlayMsgCounter.errorCount > 0) {
+	if (hasPlayErrors()) {
 		cancelPlayJob();
 		stop();
 		return;
@@ -1740,8 +1981,12 @@ void LocalEventEngine::play(const EngineJobID& jobID, const std::shared_ptr<Trig
 	}
 	masterTrigger->arm(localDeviceID);	//add local device to the arming list
 
-	resetPlayThread();
-	playThread = std::thread(&LocalEventEngine::playShot, this, std::ref(*triggerCB));	//callback to calling server (not masterTrigger) 
+	{
+		std::lock_guard lock(playThreadMutex);
+		if (!isState(EngineState::PlayReady) || playThread.joinable()) return;
+		playThread = std::thread(&LocalEventEngine::playShot, this, std::ref(*triggerCB));
+	}
+	playThreadCondition.notify_one();
 
 	//Only the job owner actually calls trigger, even if the trigger is delegated to another device
 	if (isJobOwner) {
@@ -1805,7 +2050,7 @@ void LocalEventEngine::playShot(TriggerCallback& triggerCB)
 		return;
 	}
 
-	waitForTrigger();
+	if (!waitForTrigger()) return;
 	
 	triggerCB.triggerFired(localDeviceID);		//Callback to the device that called play to confirm that this device is playing.
 												//Also, if this device is a delegated system trigger, this indicated 
@@ -1814,7 +2059,7 @@ void LocalEventEngine::playShot(TriggerCallback& triggerCB)
 	bool playedOk = playDeviceEvents();		//actually play the events on the device
 	bool ownedDevicesPlayed = waitForPlayAll();		//wait until all owned devices complete play
 
-	if (!playedOk || !ownedDevicesPlayed || localPlayMsgCounter.errorCount > 0) {
+	if (!playedOk || !ownedDevicesPlayed || hasPlayErrors()) {
 		stop();
 	}
 
@@ -1824,12 +2069,14 @@ void LocalEventEngine::playShot(TriggerCallback& triggerCB)
 		}
 	}
 	
-	playCondition.notify_all();		//wake up waitForPlayComplete
 }
 
 bool LocalEventEngine::armTrigger(TriggerCallback& triggerCB)
 {
+	std::unique_lock lock(triggerMutex);
+	if (cancelled || !isState(EngineState::PlayReady)) return false;
 	if (!setState(EngineState::WaitingForTrigger)) {
+		lock.unlock();
 		std::vector<EnginePlayingMessage> errors;
 		addPlayMessage(errors, PlayingMessageType::Error, "Failed to enter WaitingForTrigger")
 			<< "[LocalEventEngine:" << localDeviceID.getID()
@@ -1839,6 +2086,7 @@ bool LocalEventEngine::armTrigger(TriggerCallback& triggerCB)
 		return false;
 	}
 	
+	lock.unlock();
 	triggerCB.ready(localDeviceID);		//need to include jobID; or make server's callback job dependent (better!)
 
 	masterTrigger->ready(localDeviceID);
@@ -1892,13 +2140,14 @@ bool LocalEventEngine::waitForTriggerArm(const std::string& timeoutContext)
 }
 
 
-void LocalEventEngine::waitForTrigger() const
+bool LocalEventEngine::waitForTrigger() const
 {
 	std::unique_lock<std::mutex> triggerLock(triggerMutex);
 
-	while (isState(EngineState::WaitingForTrigger)) {
-		triggerCondition.wait(triggerLock);
-	}
+	triggerCondition.wait(triggerLock, [this] {
+		return cancelled || !isState(EngineState::WaitingForTrigger);
+	});
+	return !cancelled && isState(EngineState::Playing);
 }
 
 
@@ -2047,17 +2296,12 @@ void LocalEventEngine::trigger(const STI::Device::DeviceID& target)
 
 void LocalEventEngine::trigger()
 {
-	if (isState(EngineState::Playing)) {
-		return;
+	{
+		std::lock_guard lock(triggerMutex);
+		if (cancelled || !isState(EngineState::WaitingForTrigger)) return;
+		if (!setState(EngineState::Playing)) setState(EngineState::Error);
 	}
-
-	if (!setState(EngineState::Playing)) {
-		setState(EngineState::Error);
-	}
-
-	std::unique_lock<std::mutex> triggerLock(triggerMutex);
-	triggerCondition.notify_all();			//releases waitForTrigger
-
+	triggerCondition.notify_all();
 	triggerOwnedDevices();
 }
 
@@ -2228,24 +2472,22 @@ bool LocalEventEngine::appendPlayMessages(const std::vector<EnginePlayingMessage
 	return localPlayMsgCounter.errorCount > 0;
 }
 
-bool LocalEventEngine::hasPlayMessage(const std::string& name) const
+bool LocalEventEngine::hasPlayErrors() const
 {
-	std::unique_lock<std::mutex> messageLock(playMessageMutex);
-
-	return hasMessageNamed(playReadyMessages, name) || hasMessageNamed(localPlayMessages, name);
+	std::lock_guard lock(playMessageMutex);
+	return localPlayMsgCounter.errorCount > 0;
 }
 
 void LocalEventEngine::recordPlayCanceledMessage()
 {
-	if (!activePlayJob || hasPlayMessage("Play canceled")) {
-		return;
-	}
-
-	if (hasErrorMessages(playReadyMessages) || localPlayMsgCounter.errorCount > 0) {
+	if (!activePlayJob || hasErrorMessages(playReadyMessages) || hasPlayErrors()) {
 		return;
 	}
 
 	std::vector<EnginePlayingMessage> messages;
+	playStopped = true;
+	if (auto local = dynamic_cast<LocalEventEngineJob*>(activePlayJobPtr); local && local->attempt)
+		local->attempt->record({}, LocalEventEngineJob::Attempt::Cause::Withdrawal);
 	auto& msg = addPlayMessage(messages, PlayingMessageType::Error, "Play canceled");
 	msg << "[LocalEventEngine:" << localDeviceID.getID()
 		<< "] play canceled by stop request.";
@@ -2312,13 +2554,24 @@ void LocalEventEngine::measureData()
 
 void LocalEventEngine::stop()
 {
-	EngineState state = getState();
+	// The worker may hold parseMutex or playMutex. Only serialize with
+	// startup, and release the lock before invoking triggers or device code.
+	std::unique_lock startupLock(startupMutex);
+	++stopGeneration;
+	auto trigger = masterTrigger;
+	// Serialize the stop decision with both arming and firing. A stop
+	// observed at PlayReady must prevent a later transition into the wait.
+	std::unique_lock triggerLock(triggerMutex);
+	EngineState state = stateMachine.getState();
+	if (isPlayState(state)) cancelled = true;
+	triggerLock.unlock();
+	startupLock.unlock();
 	if (isPlayState(state)) {
 		recordPlayCanceledMessage();
 	}
 
-	if (masterTrigger != nullptr) {
-		masterTrigger->stop();
+	if (trigger) {
+		trigger->stop();
 	}
 
 	switch (state) {
@@ -2337,10 +2590,6 @@ void LocalEventEngine::stop()
 		releaseParseLock();
 		break;	
 	case EngineState::PreparingPlay:
-		setState(EngineState::Parsed, EngineState::Error);
-		cancelled = true;
-		releasePlayLock();
-		break;
 	case EngineState::PlayReady:
 		setState(EngineState::Parsed, EngineState::Error);
 		cancelled = true;
@@ -2349,7 +2598,6 @@ void LocalEventEngine::stop()
 	case EngineState::WaitingForTrigger:
 		setState(EngineState::Parsed, EngineState::Error);
 		cancelled = true;
-		//trigger();			//in case WaitingForTrigger
 		releaseTriggerLock();
 		releasePlayLock();
 		break;
@@ -2368,19 +2616,21 @@ void LocalEventEngine::stop()
 void LocalEventEngine::releaseParseLock()
 {
 //	std::unique_lock<std::mutex> parseLock(parseMutex);
-	parseCondition.notify_all();
+	preparationCondition.notify_all();
 }
 
 void LocalEventEngine::releasePlayLock()
 {
 //	std::unique_lock<std::mutex> playLock(playMutex);
+	preparationCondition.notify_all();
 	playCondition.notify_all();		//release play(job)
 }
 
 void LocalEventEngine::releaseTriggerLock()
 {
 	triggerTarget->cancelTrigger();
-//	std::unique_lock<std::mutex> triggerLock(triggerMutex);
+	// Pair the state change with the waiter even on the error path.
+	std::lock_guard lock(triggerMutex);
 	triggerCondition.notify_all();			//releases waitForTrigger
 }
 	
@@ -2428,8 +2678,14 @@ bool LocalEventEngine::setState(EngineState target, EngineState fallback)
 bool LocalEventEngine::setState(EngineState target)
 {
 	if (stateMachine.setState(target)) {
+		if (!isPlayState(target)) {
+			// Pair pre-launch cancellation with the waiter's predicate check.
+			std::lock_guard lock(playThreadMutex);
+			playThreadCondition.notify_one();
+		}
 
-		auto eventStatusMessage = std::make_shared<STI::Device::EngineStateMessage>(getDeviceID(), engineID, getState());
+		// Startup holds startupMutex here. Virtual getters can reenter stop().
+		auto eventStatusMessage = std::make_shared<STI::Device::EngineStateMessage>(localDeviceID, engineID, target);
 		engineStateMessageGrouper.addMessage(eventStatusMessage);
 
 		return true;

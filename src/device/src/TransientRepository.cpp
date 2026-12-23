@@ -1,3 +1,4 @@
+#include "SequenceRetention.h"
 #include "TransientRepository.h"
 
 #include <sti/engine/FullShotResult.h>
@@ -9,6 +10,7 @@
 #include <sti/utils/utils.h>
 
 #include <filesystem>
+#include <set>
 #include <system_error>
 
 using STI::Engine::TransientRepository;
@@ -26,6 +28,11 @@ using STI::Engine::EngineJobStatus;
 using STI::Engine::SequenceResult;
 
 namespace {
+
+// Reserve lazy paths even before the first file is opened. A reader holds
+// its own repository alive independently of other users of the same base.
+std::mutex directoryMutex;
+std::set<std::filesystem::path> reservedDirectories;
 
 bool ensureDirectoryExists(const std::string& pathName)
 {
@@ -64,17 +71,26 @@ TransientRepository::TransientRepository(const std::string& tempBasePath, const 
     uniqueBasePath /= "transient_cache";
     uniqueBasePath /= "tmp";
 
-    // Keep one stable path and create it lazily when requested or when a FileHolder opens a file.
-    tempResultsPath = uniqueBasePath.string();
+    std::lock_guard lock(directoryMutex);
+    auto candidate = uniqueBasePath;
+    for (size_t suffix = 1; ; ++suffix) {
+        auto key = std::filesystem::weakly_canonical(std::filesystem::absolute(candidate));
+        if (!reservedDirectories.contains(key) && !std::filesystem::exists(candidate)) {
+            tempResultsPath = candidate.string();
+            directoryKey = key.string();
+            reservedDirectories.insert(key);
+            break;
+        }
+        candidate = uniqueBasePath.string() + "-" + std::to_string(suffix);
+    }
 }
 
 TransientRepository::~TransientRepository()
 {
-    std::filesystem::path repoPath = tempResultsPath;
-
-    //Delete the temporary directory and all contents
     std::error_code ec;
-    std::filesystem::remove_all(repoPath, ec);
+    std::filesystem::remove_all(directoryKey, ec);
+    std::lock_guard lock(directoryMutex);
+    reservedDirectories.erase(directoryKey);
 }
 
 bool TransientRepository::findParseResult(const ParseID& pid)
@@ -112,15 +128,51 @@ bool TransientRepository::getSequenceResult(const SequenceID& id, std::shared_pt
     return sequenceBuffer.get(id, sequenceResult) && (sequenceResult != 0);
 }
 
+struct TransientRepository::FilePin {
+    std::shared_ptr<ShotResult> shot;
+    std::shared_ptr<STI::Utils::FileServer> server;
+    bool evicted = false;
+
+    ~FilePin()
+    {
+        if (!evicted) return;
+        try { ShotResult::deleteFiles(*shot, server); }
+        catch (...) { /* Best effort during teardown. */ }
+    }
+};
+
+std::shared_ptr<ShotResult> TransientRepository::pinFiles(const std::shared_ptr<ShotResult>& shot)
+{
+    auto snapshot = copySequenceShot(*shot);
+    std::lock_guard lock(pinMutex);
+    // Failed saves may never enter the buffer.
+    std::erase_if(pins, [](const auto& item) { return item.second.expired(); });
+    auto& slot = pins[shot->sid];
+    auto pin = slot.lock();
+    if (!pin) {
+        pin = std::make_shared<FilePin>();
+        pin->shot = std::move(snapshot);
+        pin->server = fileServer;
+        slot = pin;
+    }
+    return std::shared_ptr<ShotResult>(pin, pin->shot.get());
+}
+
 bool TransientRepository::saveShot(const ShotID& sid, const std::shared_ptr<FullShotResult>& fullShotResult)
 {
     if (fullShotResult == 0) return false;
 
     std::shared_ptr<FullShotResult> expiredResult;  //the oldest result in the buffer; ready to delete
     if (resultBuffer.addAndRemove(sid, fullShotResult, expiredResult) && expiredResult != 0) {
-        //The buffer was full. Need to delete the old result;
-        if (expiredResult->shotResult != 0) {
-            ShotResult::deleteFiles(*expiredResult->shotResult, fileServer);
+        if (auto shot = expiredResult->shotResult) {
+            std::shared_ptr<FilePin> pin;
+            {
+                std::lock_guard lock(pinMutex);
+                auto slot = pins.extract(shot->sid);
+                if (slot) pin = slot.mapped().lock();
+            }
+            if (pin) pin->evicted = true;
+            else ShotResult::deleteFiles(*shot, fileServer);
         }
     }
 

@@ -1,6 +1,7 @@
 #ifndef STI_ENGINE_RAWEVENTGROUP_H
 #define STI_ENGINE_RAWEVENTGROUP_H
 
+#include <sti/engine/SequenceAnalysis.h>
 #include <sti/fwd/RawEvent_fwd.h>
 #include <sti/fwd/MixedValue_fwd.h>
 #include <sti/engine/ParsedTag.h>
@@ -100,8 +101,13 @@ public:
     //Post-processing requests are carried alongside the group as metadata, parallel
     //to (never part of) the hard-timed event list, so they never enter the sequence
     //table or pull the post-processing device into the engine state-machine gating.
+    // Local declarations, independent of the hard-timed event table.
+    std::vector<SequenceAnalysis> sequenceAnalysis;
+    void postProcessSequence(const SequenceAnalysis& request) { sequenceAnalysis.push_back(request); }
+
     void addPostProcessRequest(const PostProcessTarget& target, const STI::Utils::MetaData& options,
-                                const StackTrace& stackTrace);
+                                const StackTrace& stackTrace, const std::string& key = "",
+                                std::shared_ptr<const AnalysisValue::Map> typedOptions = {});
     void addPostProcessRequest(const PostProcessRequest& request);   //add a fully-formed request (network deserialization)
     const std::vector<PostProcessRequest>& postProcessRequests() const;
 

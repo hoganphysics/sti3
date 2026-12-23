@@ -1,6 +1,7 @@
 #ifndef STI_ENGINE_EVENTENGINESCHEDULER_H
 #define STI_ENGINE_EVENTENGINESCHEDULER_H
 
+#include <sti/engine/PostProcessIdentity.h>
 #include <sti/device/DeviceID.h>
 #include <sti/engine/EngineJobStatus.h>
 #include <sti/device/DeviceTrace.h>
@@ -75,7 +76,7 @@ public:
     //each target along the ownership chain described by `tree`. Thin: each delivered
     //requestPostProcessing only enqueues and returns (the analysis runs async on the
     //target's worker thread). See docs/notes/postProcess-hierarchical-refactor.md.
-    virtual void distributePostProcessing(const std::vector<PostProcessRequest>& requests,
+    virtual std::vector<STI::Engine::PostProcessAdmission> distributePostProcessing(const std::vector<PostProcessRequest>& requests,
                                           const std::shared_ptr<EventEngineDependencyTree>& tree,
                                           const ShotID& shotID, const STI::Device::DeviceID& jobOwnerID) = 0;
 

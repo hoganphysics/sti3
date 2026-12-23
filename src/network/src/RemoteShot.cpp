@@ -15,8 +15,10 @@ using STI::Network::RemoteShot;
 using STI::Engine::ShotConfig;
 
 
-RemoteShot::RemoteShot(const STI::Engine::ShotConfig& shotConfig, ::STI::TNetwork::TShotCallback_var shotCallback)
-: STI::TNetwork::TReferenceHolder<STI::TNetwork::TShotCallback>(shotCallback), shotConfig(shotConfig)
+RemoteShot::RemoteShot(const STI::Engine::ShotConfig& shotConfig, ::STI::TNetwork::TShotCallback_var shotCallback,
+                       std::vector<Engine::SequenceAnalysis> declarations)
+: STI::TNetwork::TReferenceHolder<STI::TNetwork::TShotCallback>(shotCallback),
+  declarations(std::move(declarations)), shotConfig(shotConfig)
 {
 	std::unique_lock<std::mutex> shotLock(shotMutex);
 
@@ -87,6 +89,7 @@ bool RemoteShot::refreshEvents()
 		success = true;
 
 		convert<STI::TNetwork::TRawEventGroup, std::shared_ptr<STI::Engine::RawEventGroup>>(tEventGroup, rootEventGroup);
+        rootEventGroup->sequenceAnalysis = declarations;
 	}
 	catch (CORBA::TRANSIENT&) {
 	}

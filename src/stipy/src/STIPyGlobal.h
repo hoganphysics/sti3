@@ -57,7 +57,7 @@ public:
     void set_trigger(const STI::Device::DeviceID& deviceID, const STI::Engine::StackTrace& stackTrace);
 
     void postProcess(const STI::Engine::PostProcessTarget& target, const pybind11::object& options,
-                const STI::Engine::StackTrace& stackTrace);
+                const STI::Engine::StackTrace& stackTrace, const std::string& key = "");
 
     std::shared_ptr<STI::Engine::RawEventGroup> group(const std::string& name);
 

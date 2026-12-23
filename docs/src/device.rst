@@ -773,6 +773,17 @@ Implement the hook methods that matter for the hardware.  ``loadEvent`` runs
 before playback, ``playEvent`` runs at the scheduled time, and
 ``collectMeasurementData`` runs after playback to attach measurements.
 
+During local playback, ``playEvent`` can read the running jobs and call
+``cancelJob`` on its own play or ``cancelSequence`` on the enclosing sequence.
+Canceling the play withdraws that entry and leaves the sequence eligible to
+continue. Canceling the sequence also cancels its pending entries.
+
+Return promptly after requesting cancellation. The engine calls the current
+event's ``stopEvent`` after ``playEvent`` returns, before waking its measurement
+collector. Waiting inside ``playEvent`` for that hook or for job completion
+would prevent playback from finishing. Collection and saving can still run
+for the interrupted shot.
+
 .. tabs::
 
    .. code-tab:: c++
@@ -1008,12 +1019,12 @@ Typical uses are reducing or fitting a shot's measurement data, such as counting
 atoms from an absorption image or fitting a resonance scan.
 
 A common pattern is a small, dedicated "analysis" device on the STI network
-whose only job is to host post-processing targets.  Any device can host targets,
-but giving an analysis routine its own device is the recommended way to get
-parallelism, because each device runs a single shared post-processing worker.
+whose only job is to host post-processing targets. Any device can host targets.
+Each device runs one shot worker by default. Configure additional workers
+before registering targets to run callbacks concurrently on the same device.
 
 Register targets during device construction with ``addPostProcessingTarget``.
-The worker thread resolves the shot's owning device and pulls its ``ShotResult``
+Each worker resolves the shot's owning device and pulls its ``ShotResult``
 before running the callback, so the callback receives the completed shot's
 ``ShotResult`` (already loaded) and the per-request options, and returns a result
 that is broadcast to interested clients.  There is no need to look the shot up by
@@ -1089,12 +1100,57 @@ the server hierarchy.  If the owner is unreachable (typically a missing
 device broadcasts a ``Failed`` completion message whose error text distinguishes
 the two cases.
 
-When the analysis finishes, the device broadcasts a ``PostProcessingComplete``
-device message containing the ``ShotID``, target name, a success/failure status,
-the results, and an error message on failure.  Other devices and clients
-subscribe to ``PostProcessingCompleteMessage`` the same way they subscribe to
-channel updates (see `Message listeners`_ above), so a frontend or a downstream
-device can import results as they become available.
+Each invocation is identified by the pair ``(shotID, identity.requestId)`` on
+``PostProcessingCompleteMessage``. The zero-based ``identity.ordinal`` follows
+the existing group traversal (the group's own declarations, then each subgroup
+recursively). The request ID is ``post/<ordinal>`` within the actual shot.
+Skipped declarations leave gaps. Replaying the same parse runs the declarations
+again under the new ShotID. Direct manager calls without a declaration receive
+a ``direct/`` ID, skipping IDs already used for that shot. For unnumbered
+requests forwarded through the scheduler, the owner assigns a distinct
+``route/`` ID before delivery. Each unnumbered call requests new work.
+Treat both generated IDs as opaque. They include a UUID for the issuing
+manager and a counter, so independent managers can issue IDs for the same
+shot. The routing worker tries a new ID only when the destination confirms
+a duplicate for an unnumbered request. After eight collisions the owner
+records a failed completion under a fresh ID. A lost reply never triggers
+another attempt.
+
+Use a fresh request ID for a new analysis of the same shot. To retry a
+delivery, supply the original explicit ID. Reusing a label,
+target or options never merges calls. While the pair is retained, a repeated
+delivery of the same ID on the same shot produces no additional completion.
+The manager protects pending and running IDs, including stalled calls, and
+keeps the latest 4,096 terminal records (including forwarding replies and
+rejections). A timeout counts when reported. If it leaves the window while
+the call is still running, its record stays protected until the call returns.
+A late return never changes completion order. Once protection ends and the
+record is evicted, an explicit retry can execute again. The manager does
+not retry automatically.
+
+The owner queues forwarding separately from acquisition and analysis. Admission
+replies follow input order. ``Accepted`` at the owner for a forwarded request
+means queued for routing. Each intermediate hop returns the destination's
+admission to the owner's routing worker. The destination records a rejection
+for an unknown target name or stopped queue. If the route is lost or the
+routing worker fails to start, the owner records a failure. The next routed
+invocation can start a new worker. Missing devices at parse time still produce a warning
+and are skipped. None of these outcomes changes the shot's ``PlayComplete``.
+
+The responsible manager records the outcome before attempting a
+``PostProcessingComplete`` broadcast. It includes the shot, target name,
+identity (including the optional ``key``), typed ``options``, status, and
+results or an error. Fetch and callback errors fail only that invocation.
+Shutdown closes admission and fails queued work. A callback can call ``stop()``
+and return its result normally. Keep the manager alive until the callback returns.
+An external ``stop()`` or destruction from outside the workers joins all
+shot workers, the routing worker and the watchdog. Active callbacks and RPCs
+must return for shutdown to finish.
+
+Use matching builds on all peers. The request and completion wire formats
+changed and the admission operations use V2. A transport error after remote
+acceptance can leave the caller uncertain whether the remote callback ran. There
+is no retry, durable recovery or cross-device exactly-once guarantee.
 
 Targets are reached through the abstract ``Device`` interface, so a device's
 ``PostProcessingManager`` is available to local and remote callers alike:
@@ -1127,9 +1183,8 @@ client-side timing-file API.  A complete runnable device is in
 
 Implementation notes for device authors:
 
-* Each device runs a single post-processing worker thread, started lazily on the
-  first registered target.  Devices that never register a target carry no extra
-  thread.
+* Each device starts its analysis workers and one watchdog lazily on first
+  shot target registration. The separate routing worker starts on first use.
 * Post-processing requests never enter the hard-timed event table, so a
   post-processing device is never pulled into a shot's parse/play gating.  A
   request whose target cannot be resolved produces a non-fatal parse warning, not
@@ -1142,6 +1197,210 @@ Implementation notes for device authors:
   so the heavy analysis still runs asynchronously off the play path.
 * Target registration is expected during device construction, before the device
   is served.  Register all targets up front.
+
+Parallel shot analysis
+^^^^^^^^^^^^^^^^^^^^^^
+
+The default of one worker executes requests in FIFO order. To opt in, call
+``setPostProcessingWorkers(n)`` on the local device before registering any
+shot or sequence target. C++ and Python accept counts from 1 through 64.
+The pool belongs to this device and serves only per-shot callbacks.
+
+.. code-block:: python
+
+   def image_mean(shot, options):
+       pixels = options["pixels"]
+       return {"mean": sum(pixels) / len(pixels)}
+
+   device.setPostProcessingWorkers(4)
+   device.addPostProcessingTarget("mean", image_mean)
+
+See ``examples/python/postProcess/workers.py`` for a simulated shot.
+Requests for the same shot and target can overlap and finish out of order.
+Correlate outcomes by shot and invocation ID. Labels may repeat. Progress
+and final sequence callbacks have separate workers and can overlap even
+with a single shot worker.
+
+Use reentrant callbacks. Keep intermediate values local and protect shared
+device state with a lock. Use a thread-safe queue for display and logging,
+or synchronize complete log entries. Treat input files as read-only and
+use distinct output paths per invocation. Serialize access to any shared
+file handles or persistence clients used by your own code.
+
+The pool serializes shot retrieval and prepares private measurement data
+for parallel callbacks, including typed binary buffers and images nested
+in image metadata. Retrieval, including waiting for persistence and
+copying buffers, counts toward the fetch deadline. Large images can consume
+one copy per worker. Files on disk and measurement file servers remain
+shared. Read attachments into a separate destination for each callback.
+Additional workers can
+overlap I/O and native fits that release Python's GIL. CPU-bound Python
+bytecode still shares the GIL on standard CPython builds. Check native
+library thread counts (for example, BLAS or OpenMP) before increasing the
+pool size. Benchmark with representative data.
+
+Local analysis limits and recovery
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+By default each device accepts 64 waiting invocations in one shared FIFO
+in addition to the active workers. A full queue immediately fails
+only the excess invocation with ``post-processing queue full``. The independent
+routing worker accepts up to capacity plus one outstanding deliveries,
+including any in flight. Routing overflow fails at the owner. Neither queue
+waits for space. These limits count requests, not bytes. Size options and
+results accordingly. Message listeners and their queues are separate.
+
+Configure the local device while idle. Capacity must be 1 through 4096.
+Both timeouts must be positive and are measured in milliseconds.
+
+* ``fetchTimeoutMs`` defaults to 30 seconds for owner lookup and shot retrieval.
+* ``fitTimeoutMs`` defaults to 5 minutes for **any in-process per-shot callback**.
+  The phase name is ``fit`` even when the callback computes an image mean.
+  For Python callbacks, time spent waiting for the GIL counts toward this deadline.
+
+Each phase starts its own monotonic clock when the worker enters it.
+Time spent waiting in the FIFO is excluded. This example requests cancellation
+after 45 seconds if the callback is still running when you check its state.
+
+.. code-block:: python
+
+   device.configurePostProcessing(capacity=8, fetchTimeoutMs=5000, fitTimeoutMs=60000)
+   state = device.postProcessingState()
+   print(state.phase, state.elapsedMs, state.queueDepth, state.stalled)
+   if state.phase == "fit" and state.elapsedMs > 45000:
+       device.cancelPostProcessing(state.run)
+
+The runnable example in ``examples/python/postProcess/limits.py`` registers
+``imageMean`` and calls the callback directly with simulated pixels. For
+``[1, 2, 3]`` it returns ``{"mean": 2.0}``. The callback checks for cancellation
+between pixels so it can stop before processing the rest of an image.
+
+In C++, include ``<sti/device/PostProcessingControl.h>`` and use
+``std::dynamic_pointer_cast<STI::Device::PostProcessingControl>(manager)``
+on a local manager. Use ``setPostProcessingWorkers``, ``configure``, ``state`` and ``cancel``.
+These controls are local only. The snapshot also reports the configured
+limits, outstandingRoutes, records and stopped state.
+
+The run number identifies one fetch and callback. Inside a shot callback
+the state fields above describe its own run. Elsewhere they describe the
+first active worker in pool order, or idle when none are active.
+``state.workers`` gives the configured count. Inspect ``state.activeRuns`` to
+see every active run and choose the specific run number to cancel.
+
+.. code-block:: python
+
+   for run in device.postProcessingState().activeRuns:
+       if run.phase == "fit" and run.elapsedMs > 45000:
+           device.cancelPostProcessing(run.run)
+
+A stale or idle cancellation returns false. A successful request sets ``cancellationRequested``. Check it
+between steps and return or raise promptly. Canceling during retrieval
+skips the callback. Canceling during the callback discards its result.
+Cancellation cannot interrupt a blocking call. Shutdown also signals cooperation, while a
+running callback may still return normally within its deadline.
+
+On an in-process timeout the watchdog marks the worker stalled, requests cancellation
+and fails that invocation. Healthy workers continue processing the queue.
+When all workers are stalled, waiting invocations fail and new analyses
+fail immediately until a worker returns. A late fetch cannot
+start a callback and a late result cannot replace a timeout. Once the call
+returns, the worker can take fresh work unless stopped. No automatic retry
+occurs. The watchdog never kills or detaches a thread. A stuck call can
+block joins indefinitely, and a native callback holding the GIL can block
+all Python code in that interpreter. For such workloads run analysis in
+a separate supervised device process. Stop routing to the affected device,
+capture diagnostics, request graceful shutdown and use the supervisor to
+restart the device process if it cannot exit. Verify idle state and partner
+access before restoring traffic. In-memory history is lost on restart.
+
+Isolating a local Python analysis
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For callbacks that can hang, register an importable function on the local
+analysis device. Run ``python examples/python/postProcess/isolated_mean.py``
+with STIPy installed. The simulated camera saves a 2 × 2 image. After one
+region stalls, two queued callbacks compute means of 4 and 7. The same
+FIFO, invocation IDs, duplicate protection, collection and completion
+messages apply.
+
+Ordinary and isolated targets share the configured shot worker pool.
+With one worker, the next request waits for child cleanup. With four,
+up to four children can run, or ordinary callbacks can run alongside
+them. Each supervisor occupies one slot until its child is reaped.
+Its timeout neither stalls other workers nor drains the queue.
+Use the run number from ``state.activeRuns`` to cancel one invocation.
+External shutdown signals all supervisors and waits for each child,
+as well as any ordinary callbacks still running.
+
+.. code-block:: python
+
+   device.addIsolatedPostProcessingTarget(
+       "mean", "isolated_mean:image_mean",
+       executionTimeoutMs=200, startupTimeoutMs=10000, graceMs=50
+   )
+
+Put the function in an importable module on the parent's Python path.
+Guard application startup with ``if __name__ == "__main__"``. Each invocation
+gets a fresh interpreter. Use a top-level function, without a device, bound
+method, closure or shared mutable state.
+
+.. code-block:: python
+
+   def image_mean(shot, options, canceled):
+       from statistics import mean
+       if canceled():
+           raise RuntimeError("canceled")
+       image = shot["measurements"][0]["data"]
+       return {"mean": mean(image["pixels"])}  # 8-bit grayscale
+
+Register the isolated target on the shot owner before playback. Before save
+converts local measurements to file references, the owner copies resident
+image and binary bytes once per shot. Budget for that memory copy on the
+play thread. Queued invocations share the snapshot until the last one
+finishes or is dropped. Analysis does no repository or partner I/O.
+Missing local input (including RPC delivery) fails that invocation.
+The worker copies the shot ID text (``sid``) and
+``measurements``, each with ``device``, ``channel``, ``time`` and ``data``.
+Inputs and options are read-only mappings, tuples, scalars and bytes.
+Resident images expose ``width``, ``height`` and ``pixels`` (raw bytes).
+File handles, unloaded images and remote streams are unsupported.
+Return a dictionary with string keys and values consisting of strings,
+booleans, signed 32-bit integers, finite floats, None or lists of these.
+Use trusted modules only. The child runs with the permissions of the parent.
+Avoid spawning descendants. Only the immediate child is managed.
+
+* ``fetchTimeoutMs`` guards the worker's initial lookup. Phase ``isolated``
+  covers local copying, startup, execution and cleanup. Allow memory and
+  local temporary space for the queue and input copies. Parent-side copying,
+  OS process creation and filesystem operations require a responsive host.
+* ``startupTimeoutMs`` (default 10000) covers launch, input loading and
+  imports. A stalled import fails with ``startup_timeout``.
+  The required positive ``executionTimeoutMs`` starts at callback entry and
+  includes writing the reply. Queue time and startup are excluded.
+  The legacy ``fitTimeoutMs`` does not apply. Collection wait starts at
+  sequence finalization. A consumer's deadline never stops the child.
+* On expiry the parent requests cancellation, waits up to ``graceMs``
+  (default 100, range 0 to 5000), then kills and reaps a stuck child.
+  The callback may poll ``canceled()``. Late replies are discarded.
+  An execution timeout produces one ``execution_timeout`` failure.
+  Once the supervisor records a timeout, ``cancellationRequested`` is true
+  during cleanup and ``cancelPostProcessing`` returns false for that run.
+  A crash, launch error or invalid response also fails just that request.
+  Each invocation has one launch attempt and no automatic retries.
+* ``cancelPostProcessing(state.run)`` interrupts the active invocation.
+  ``stopPostProcessing()`` permanently closes the manager and joins its
+  workers when called externally. At normal Python exit STIPy calls this
+  for each live device with isolated targets so the supervisor can reap
+  its child before interpreter teardown. Abrupt parent termination bypasses
+  this cleanup. Legacy callbacks still need to cooperate.
+  A collector using ``wait=None`` sees both failed and successful matches.
+
+As a sizing example, 11 local Linux runs per payload with Python 3.13
+gave median times to enter a trivial callback of 33 ms (empty), 35 ms
+(1 MiB) and 45 ms (8 MiB). Median round trips were 44, 44 and 57 ms.
+These measurements start with an in-memory Python byte string, include
+temporary file transfer, and exclude STIPy conversion, acquisition and queue
+time. Measure with your own import costs and data before choosing limits.
 
 Logging
 *******
@@ -1709,3 +1968,180 @@ Use these examples as starting points for specific device features:
      - saving and loading channel and attribute state
    * - ``fileMeasurement``
      - storing file-oriented measurement data
+
+Sequence analysis notifications
+-------------------------------
+
+Register a shot target for arbitrary per-shot analysis such as an image
+mean. Register the final target separately with
+``addPostProcessingSequenceTarget``. To collect results, host both targets
+on the same analysis device and register the owner and analysis device
+with each other using ``addPartner`` before connecting their hubs. The owner
+coordinates remote waits. Keep shot reads within the callback or an
+explicit retention scope. A display update holds no shot or file lease.
+
+Subscribe before submission. A local device can use its own ID. A Jupyter
+client uses the server's ID to receive relayed updates from its devices.
+
+.. code-block:: py
+
+    from queue import Queue
+    import stipy as sti
+
+    updates = Queue()
+    device.getMessageReceiver().addListener(
+        sti.DeviceMessageType.SequenceAnalysisUpdate, device.getID(),
+        "analysis display", updates.put)
+
+Each notification carries ``owner``, ``seqid``, ``requestId``, ``targetName``,
+``finished``, ``total``, ``run``, ``collection``, ``analysis``, ``results`` and
+``errorMessage``. Use the owner including target server, sequence timestamp
+and job source, and stable request ID together. Retain terminal state over
+delayed progress and duplicate deliveries. The owner sends acquisition counts
+independently of the optional target hook. The coordinating manager reports
+waits, final dispatch and the result. A failed or canceled run can still
+produce useful analysis. Collection cancellation skips the pending callback
+and reports failure. The original ``PostProcessingComplete`` shot messages and
+local ``SequencePostProcessingComplete`` listeners continue independently.
+
+For device-specific views subscribe to ``DeviceMessageType.AnalysisPreview``.
+The scheduler stamps each admitted sequence and each accepted play at the
+owner. All ROI keys for one play share its order. Late declarations retain
+the sequence order. Compare orders only within the same owner, manager
+incarnation and target kind. Request IDs distinguish invocations within
+a run and can repeat in the next run.
+
+``AnalysisPreviewMessage`` contains ``state`` (the display fields above),
+``route`` (cursor, destination and diagnostic), optional ``shot`` and
+``key``, and the shot request ``ordinal``. Use ``shot`` when present,
+including the parse and play sources, both timestamps and the sequence
+entry index and repeat if applicable. Ignore the sequence fields in
+``state`` for a shot. The executing manager publishes shot completions.
+The coordinator checks the remote executor and publishes the final
+sequence outcome once. A route error can occur before execution.
+Preview validation leaves callback dispatch unchanged.
+
+V5 adds preview messages, admission metadata, owner cursors and executor
+confirmation. It preserves earlier shot and sequence record layouts.
+An older partner may execute work without a routable preview. Never
+reconstruct destinations from legacy messages or the relay trace.
+
+Use matching core builds on the client, server and participating devices.
+V4 submissions carry timing-file or attached declarations to the scheduler.
+Ordinary shots and plans without declarations use the existing operations.
+A legacy scheduler cannot accept a V4 submission. The V3 partner protocol
+alone does not provide the Jupyter display. An older STIPy without the new
+message type skips the display listener. See the simulated walkthrough in
+:doc:`stipy` for waits, partial results and the Jupyter controls.
+
+Local sequence completion
+-------------------------
+
+The scheduler that accepts a sequence emits one completed-list job update
+when the run is sealed and all accepted parse and play jobs have returned.
+Playback includes the owner's synchronous save attempt. Asynchronous shot
+analysis may still be running. A sequence status of ``Completed`` means
+the run has settled, even if every parse failed. Explicit cancellation
+ends with ``Canceled`` after outstanding work drains.
+
+Mixed ``getJobIDs`` sets group parses, plays and sequences in that order,
+using each type's ID order within its group. In normal mode the scheduler
+selects the next sequence by its oldest queued entry submission, breaking
+ties by job ID. Play priority still follows parse ID then play submission
+time. Use ``getJob`` for parse and play IDs and ``getSequenceResult`` for
+sequence results. While the parse is registered, playback and cancellation
+use its stored sequence entry even when given a ``ParseID`` reconstructed
+from its string. Reconstructing the ID does not reopen a closed sequence.
+
+Engine conflict policies can query the job lists during conflict and
+unload checks. A conflict check may run again if jobs change during the
+call. Return promptly so the scheduler can continue assigning work.
+
+* A fixed plan includes every submitted table entry, including repeats.
+  ``repeats`` counts extra runs and defaults to zero (one run). It is
+  metadata only. Supply each (index, repeat) row explicitly.
+  It finishes automatically when every row has a terminal outcome. If the
+  producer omits plays, call ``closeSequence`` to mark those rows skipped.
+* An open plan accepts additional entries until close or cancellation.
+  The first append to an empty plan uses index zero. Submit the intended
+  plays before closing. Closing rejects further submissions and lets queued
+  work finish. Canceling stops active work and cancels unstarted rows.
+* A parse job can be ``Running`` during dependency discovery. If canceled
+  before the engine starts parsing, the worker skips the device parser.
+  The scheduler waits for the worker to return and records ``Canceled``
+  with no shot save attempt. This also applies if you withdraw the parse
+  with ``cancelJob`` after the engine reaches ``Parsed`` while the job is
+  still ``Running``. Only that row is canceled. Earlier discovery or
+  parser errors remain failures. Withdrawing a queued or running parse
+  directly on a participating local device cancels the row without a shot
+  save, even if that device has already sent a successful parse message.
+  The owner waits for local workers to settle before allowing playback.
+* For each parse or play, local devices share the first error or cancellation.
+  If a target records an error before cancellation, the row keeps
+  ``ParseFailed`` or ``PlayFailed`` even when the completion message arrives
+  after cancellation. If cancellation comes first, a later target error
+  leaves the row ``Canceled``. The save outcome is recorded separately.
+* A play job can be ``Running`` while its engine is still ``Parsed``.
+  If cancellation wins before playback preparation, the worker returns
+  without running events or saving a shot. The row records ``Canceled``
+  and ``NotAttempted``, even if it already has a shot ID. Canceling only
+  the running play leaves the sequence itself uncanceled.
+  If cancellation interrupts playback, the worker waits for local
+  measurement collection to return before saving or finalizing. A canceled
+  run can still contain a successfully saved shot. The scheduler captures
+  shot configuration and root overrides before admission so shot getters
+  can query job and sequence status.
+  The scheduler delivers job updates in transition order outside the job
+  lock. A dispatcher can query job lists during delivery. The live lists
+  may already reflect a later transition. Queued and running updates carry
+  message counts from admission. Completed and archived updates include
+  the worker's final counts. The scheduler releases evicted jobs outside
+  its lock, so a shot destructor can query the completed list.
+* In the owner's local C++ process, fetch a fresh ``SequenceResult`` with
+  ``PersistenceManager::getSequenceResult`` after the update. Check
+  ``finalized``. The returned copy is independent of the cached snapshot.
+  Iterate ``outcomes`` in repeat then index order. Use that same key for
+  ``sequence->sequenceTable`` (scan overrides), ``status`` and optional
+  ``shots``. Each outcome records ``execution``, ``reason``, ``save`` and
+  ``saveReason``. Use a distinct full index for each play.
+
+If a queued play is canceled while parsing is still in progress, a parse
+failure takes precedence over the skipped play. A successful parse in that
+case leaves the row skipped. Canceling a sequence while a parse error is
+being saved preserves the failed row and its diagnostic. Aborting an
+active parse before it fails leaves that row canceled. The scheduler waits
+for the diagnostic write to return before finalizing. Saving an earlier
+live result cannot replace a cached final snapshot.
+
+For local sequence entries, stopping an engine can leave a target device
+parsing or collecting measurements. The owner waits for those local jobs
+to settle before saving the shot or publishing the final result. Remote
+devices retain their existing message timeouts. A target playback error
+can produce ``PlayFailed`` with ``Saved`` when the owner successfully
+writes a complete record of the failed shot. Withdrawing a queued or
+starting local target play before ``PlayReady`` wakes the owner and
+cancels that entry without canceling the sequence. An earlier playback
+error still takes precedence.
+
+If a local target cannot buffer its data, the owner still attempts its
+write. A successful write then reports ``Partial`` with the first target
+save failure in ``saveReason``. A failed owner write reports ``Failed``.
+Neither storage failure changes the playback outcome.
+
+The scheduler copies scan overrides at submission and on each final read,
+including values nested in vectors. Read local binary coordinates with
+``getBytes()``, ``length()`` and ``wordsize()``. The snapshot stores bytes
+without the original C++ pointer type. Image overrides and binary inputs
+requiring a stream fetch return ``Canceled`` on submission. An open scan
+retains its previous entries when an append is rejected.
+
+An assigned shot ID or a legacy sequence XML entry can exist before a shot
+write succeeds. ``Saved`` records a successful owner write with a complete
+device record. ``Partial`` indicates an incomplete record after a successful
+write. ``Failed`` reports a rejected or throwing save. ``NotAttempted``
+covers entries without a save. Always check shot retrieval separately.
+Repository eviction, missing files or unreachable devices can prevent a
+later read. Final snapshots are bounded by the local sequence buffer size.
+Legacy XML and remote transport do not carry this additional metadata.
+
+See ``examples/cpp/sequence/finalResult.cpp`` for a simulated canceled scan.

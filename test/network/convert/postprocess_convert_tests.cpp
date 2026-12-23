@@ -48,7 +48,9 @@ TEST_CASE("NetworkConvert: RawEventGroup post-processing side-list round trips",
     options.addMetaData("fitType", MixedValue(std::string("gaussian")));
 
     PostProcessTarget target(RawEventTargetDevice(analysisID), "Blue MOT");
-    group->addPostProcessRequest(PostProcessRequest(target, options));
+    PostProcessRequest request(target, options);
+    request.identity = {"post/3", 3, "upper"};
+    group->addPostProcessRequest(request);
 
     // An abstract, name-only target should survive too.
     PostProcessTarget abstractTarget("OtherAnalysis", "Red MOT");
@@ -65,6 +67,9 @@ TEST_CASE("NetworkConvert: RawEventGroup post-processing side-list round trips",
     const auto& requests = restored->postProcessRequests();
     REQUIRE(requests.size() == 2);
 
+    CHECK(requests[0].identity.requestId == "post/3");
+    CHECK(requests[0].identity.ordinal == 3);
+    CHECK(requests[0].identity.key == "upper");
     CHECK(requests[0].target().name() == "Blue MOT");
     CHECK_FALSE(requests[0].target().isAbstract());
     CHECK(requests[0].target().device().deviceID() == analysisID);
@@ -125,6 +130,8 @@ TEST_CASE("NetworkConvert: PostProcessingCompleteMessage round trips through TAn
     {
         auto message = std::make_shared<PostProcessingCompleteMessage>(trace);
         message->targetName = "fit";
+        message->identity = {"post/3", 3, "upper"};
+        message->options.addMetaData("scale", MixedValue(0.125));
         message->status = PostProcessingStatus::Success;
         message->results.addMetaData("amplitude", MixedValue(2.5));
 
@@ -138,6 +145,10 @@ TEST_CASE("NetworkConvert: PostProcessingCompleteMessage round trips through TAn
         auto restored = std::dynamic_pointer_cast<PostProcessingCompleteMessage>(restoredBase);
         REQUIRE(restored != nullptr);
         CHECK(restored->targetName == "fit");
+        CHECK(restored->identity.requestId == "post/3");
+        CHECK(restored->identity.ordinal == 3);
+        CHECK(restored->identity.key == "upper");
+        CHECK(restored->options.getMetaData("scale").getDouble() == 0.125);
         CHECK(restored->status == PostProcessingStatus::Success);
         CHECK(restored->results.contains("amplitude"));
         CHECK(restored->results.getMetaData("amplitude").getDouble() == 2.5);

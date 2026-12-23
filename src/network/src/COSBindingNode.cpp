@@ -112,6 +112,7 @@ void COSBindingNode::walkBranches(CosNaming::NamingContext_var& nodeContext)
 	}
 	
 	try {
+		omniORB::setClientCallTimeout(nodeContext, 1500);
 		nodeContext->list(0, biList, biIter);
 	}
 	catch(CORBA::TRANSIENT&) {
@@ -136,6 +137,7 @@ void COSBindingNode::walkBranches(CosNaming::NamingContext_var& nodeContext)
 		return;
 	}
 
+	omniORB::setClientCallTimeout(biIter, 1500);
 	while(biIter->next_one(binding))
 	{
 		i++;

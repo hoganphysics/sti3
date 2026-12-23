@@ -2,6 +2,8 @@
 #define STI_ENGINE_POSTPROCESSREQUEST_H
 
 
+#include <sti/engine/SequenceAnalysis.h>
+#include <sti/engine/PostProcessIdentity.h>
 #include <sti/engine/PostProcessTarget.h>
 #include <sti/engine/CompressedStackTrace.h>
 #include <sti/utils/MetaData.h>
@@ -23,6 +25,10 @@ namespace Engine
 class PostProcessRequest
 {
 public:
+
+    // Preserve container types that MixedValue cannot distinguish locally.
+    std::shared_ptr<const AnalysisValue::Map> typedOptions;
+    PostProcessIdentity identity;
 
     PostProcessRequest();
     PostProcessRequest(const PostProcessTarget& target, const STI::Utils::MetaData& options);

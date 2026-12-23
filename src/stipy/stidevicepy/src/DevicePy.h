@@ -42,6 +42,7 @@ public:
 
     void setDevice(const std::shared_ptr<STI::Device::Device>& device);
     std::shared_ptr<STI::Device::Device> getDevice();
+    virtual std::shared_ptr<STI::Device::Device> currentDevice() const { return device_; }
 
 	    const STI::Device::DeviceID getID() const;
 	    std::vector<STI::Device::PartnerDeviceInfo> getPartnerDevices() const;
@@ -60,6 +61,8 @@ public:
     std::shared_ptr<STI::Device::LogManager> getLogManager();
     std::shared_ptr<STI::Device::VersionManager> getVersionManager();
 
+    std::pair<std::string, std::uint64_t> getAnalysisCursor();
+    std::vector<STI::Device::PostProcessingTargetInfo> getPostProcessingSequenceTargets();
     std::vector<STI::Device::PostProcessingTargetInfo> getPostProcessingTargets();
 
     bool write(short channel, const MixedValuePy& value);

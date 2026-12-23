@@ -1,3 +1,5 @@
+#include "SequenceCollection.h"
+#include "SequenceRetention.h"
 #include "LocalEventEngineScheduler.h"
 
 #include <sti/fwd/RawEvent_fwd.h>
@@ -22,6 +24,8 @@
 #include <sti/engine/SequenceID.h>
 #include <sti/engine/SequenceJob.h>
 #include <sti/engine/SequenceResult.h>
+#include "SequenceOverrides.h"
+#include <stdexcept>
 #include <sti/engine/Shot.h>
 #include <sti/engine/ShotID.h>
 #include <sti/engine/StackTraceData.h>
@@ -37,8 +41,10 @@
 #include "LocalEventEngine.h"
 #include "LocalEventEngineDependencyParser.h"
 #include "LocalEventEngineFactory.h"
-#include "LocalEventEngineJob.h"
+#include "LocalJobAttempt.h"
+#include "ParseWithdrawal.h"
 #include "LocalPersistenceManager.h"
+#include "LocalPostProcessingManager.h"
 #include "LocalShot.h"
 
 
@@ -98,6 +104,45 @@ using STI::Engine::SequenceSchedulingMode;
 std::map<std::string, unsigned> LocalEventEngineScheduler::playMessageIDs;
 
 namespace {
+
+void collectAnalysis(const std::shared_ptr<STI::Engine::RawEventGroup>& group,
+                     std::vector<STI::Engine::SequenceAnalysis>& declarations)
+{
+    if (!group) return;
+    const auto& requests = group->sequenceAnalysis;
+    declarations.insert(declarations.end(), requests.begin(), requests.end());
+    for (const auto& child : group->getSubgroups()) collectAnalysis(child, declarations);
+}
+
+void mergeAnalysis(std::vector<STI::Engine::SequenceInvocation>& registry,
+                   const std::vector<STI::Engine::SequenceAnalysis>& declarations,
+                   const std::string& source)
+{
+    for (const auto& request : declarations) {
+        auto existing = std::find_if(registry.begin(), registry.end(), [&](const auto& item) {
+            return request.key ? item.request.key == request.key : item.request == request;
+        });
+        if (existing == registry.end()) {
+            registry.push_back({request, "sequence-" + std::to_string(registry.size() + 1), source, {}});
+        }
+        else if (existing->request != request && existing->error.empty()) {
+            existing->error = "Conflicting sequence key '" + *request.key + "' at " +
+                              existing->source + " and " + source;
+            if (source == "submission") throw std::invalid_argument(existing->error);
+        }
+    }
+}
+
+void collectOverrides(const std::shared_ptr<STI::Engine::RawEventGroup>& group,
+                      std::set<STI::Engine::ParsedVar>& overrides)
+{
+    if (!group) return;
+    for (auto var : group->getOverwrittenVars()) {
+        var.setParentGroup(nullptr); // retain the cached group name without borrowing the shot
+        overrides.insert(std::move(var));
+    }
+    for (const auto& child : group->getSubgroups()) collectOverrides(child, overrides);
+}
 
 std::chrono::milliseconds getPositiveMilliseconds(
     const Configuration& config,
@@ -173,6 +218,7 @@ sequenceSchedulingMode(getConfiguredSequenceSchedulingMode(config))
 
     localDependencyParser = std::make_shared<LocalEventEngineDependencyParser>(localDevice);
 
+    conflictPolicy = std::make_shared<EngineConflictPolicyDefault>();
     running = true;
     schedulerThread = std::thread(&LocalEventEngineScheduler::assignJobs, this);
 
@@ -182,10 +228,6 @@ sequenceSchedulingMode(getConfiguredSequenceSchedulingMode(config))
     setEngineFactory(engineFactory);
 
     engineSchedulerMessageListenerDelegate = std::make_shared<LocalEventEngineScheduler::EngineSchedulerMessageListenerDelegate>(this);
-
-    conflictPolicy = std::make_shared<EngineConflictPolicyDefault>();
-
-    // sequenceJobs.addListener()
 
 }
 
@@ -220,7 +262,9 @@ bool LocalEventEngineScheduler::parseSequenceSchedulingMode(const std::string& v
 
 void LocalEventEngineScheduler::setSequenceSchedulingMode(SequenceSchedulingMode mode)
 {
+    std::lock_guard lock(jobMutex);
     sequenceSchedulingMode.store(mode);
+    ++schedulingRevision;
     jobCondition.notify_all();
 }
 
@@ -247,7 +291,7 @@ bool LocalEventEngineScheduler::getDependencyParser(std::shared_ptr<EventEngineD
 
 void LocalEventEngineScheduler::stop()
 {
-    // std::unique_lock<std::mutex> jobLock(jobMutex);
+    std::lock_guard lock(jobMutex);
     running = false;
 
     jobCondition.notify_all();
@@ -309,11 +353,7 @@ EngineState LocalEventEngineScheduler::getEngineState(const EngineID& engineID) 
 void LocalEventEngineScheduler::clearEngine(const EngineID& engineID)
 {
     std::shared_ptr<EventEngineManager> manager;
-    std::shared_ptr<LocalEventEngine> engine;
-
-    if (engineManagers.get(engineID, manager) && manager != 0 && manager->getEngine(engine) && engine != 0) {
-        engine->clear();
-    }
+    if (engineManagers.get(engineID, manager) && manager) manager->clearEngine();
 }
 
 void LocalEventEngineScheduler::stopEngine(const EngineID& engineID)
@@ -324,7 +364,7 @@ void LocalEventEngineScheduler::stopEngine(const EngineID& engineID)
     if (engineManagers.get(engineID, manager) && manager != 0 && manager->getEngine(engine) && engine != 0) {
         std::shared_ptr<EventEngineJob> job;
         if (manager->getJob(job) && job != 0 && job->getStatus() == EngineJobStatus::Running) {
-            _cancelJob(job->getJobID());
+            cancelJob(job->getJobID());
         }
         else {
             engine->stop();
@@ -347,65 +387,34 @@ void LocalEventEngineScheduler::getEngineStates(std::map<EngineID, EngineState>&
 void LocalEventEngineScheduler::setEngineConflictPolicy(const std::shared_ptr<EngineConflictPolicy>& policy)
 {
     if (policy == 0) return;
-    conflictPolicy = policy;
+    auto replacement = policy;
+    std::lock_guard lock(jobMutex);
+    conflictPolicy.swap(replacement);
+    ++schedulingRevision;
+    jobCondition.notify_all();
 }
 
 EngineJobStatus LocalEventEngineScheduler::getStatus(const ParseID& pid)
 {
-    // Keep status lookup atomic with respect to queued/running/completed map
-    // transitions. Ticket creation calls this immediately after submission and
-    // must not observe the brief gap while assignJob moves a job between maps.
-    std::unique_lock<std::mutex> jobLock(jobMutex);
-
-    std::shared_ptr<EventEngineJob> job;
-
-    EngineJobStatus status;
-    
-    if (findJob(pid, job)) {
-        status = job->getStatus();
-    }
-    else {
-        status = EngineJobStatus::NotFound;
-    }
-
-    return status;
+    std::lock_guard lock(jobMutex);
+    auto it = jobMetadata.find(EngineJobID(pid));
+    return it == jobMetadata.end() ? EngineJobStatus::NotFound : it->second.status;
 }
 
 EngineJobStatus LocalEventEngineScheduler::getStatus(const ShotID& sid)
 {
-    // See the ParseID overload: all three job maps form one logical registry.
-    std::unique_lock<std::mutex> jobLock(jobMutex);
-
-    std::shared_ptr<EventEngineJob> job;
-
-    EngineJobStatus status;
-    
-    if (findJob(sid, job)) {
-        status = job->getStatus();
-    }
-    else {
-        status = EngineJobStatus::NotFound;
-    }
-
-    return status;
+    std::lock_guard lock(jobMutex);
+    auto it = jobMetadata.find(EngineJobID(sid));
+    return it == jobMetadata.end() ? EngineJobStatus::NotFound : it->second.status;
 }
 
 EngineJobStatus LocalEventEngineScheduler::getStatus(const SequenceID& seqID)
 {
     std::shared_ptr<SequenceJob> job;
 
-    EngineJobStatus status;
-    
-    if (findJob(seqID, job)) {
-        status = job->getJobStatus();
-    }
-    else {
-        status = EngineJobStatus::NotFound;
-    }
-
-    return status;
+    std::lock_guard lock(jobMutex);
+    return getSequenceJob(seqID, job) ? job->getJobStatus() : EngineJobStatus::NotFound;
 }
-
 
 /// Recursively find all concrete event targets in event group
 void LocalEventEngineScheduler::findEventTargets(const std::shared_ptr<STI::Engine::RawEventGroup>& eventGroup, std::set<DeviceID>& eventTargets)
@@ -500,6 +509,10 @@ void LocalEventEngineScheduler::parseJob(const std::shared_ptr<EventEngineJob>& 
     if (job->getShot(shot)) {
         shot->getRootEventGroup(eventGroup);
     }
+
+    // A lookup may finish after cancellation. Discard its result before
+    // reporting a missing group or starting timing-file transfers.
+    if (job->getStatus() == EngineJobStatus::Canceled) return;
 
     if (eventGroup != 0) {
         findEventTargets(eventGroup, eventTargets);
@@ -612,139 +625,190 @@ void LocalEventEngineScheduler::parseJob(const std::shared_ptr<EventEngineJob>& 
 }
 
 
-PlayJobStatus LocalEventEngineScheduler::play(const ParseID& parseID, const EngineJobSourceID& source)
+PlayJobStatus LocalEventEngineScheduler::play(const ParseID& key, const EngineJobSourceID& source)
 {
     PlayJobStatus playJobStatus;
-    playJobStatus.sid = ShotID::generateUniqueID(parseID, source);
     playJobStatus.status = EngineJobStatus::New;
-
-    std::shared_ptr<SequenceJob> seqJob;
-    if (parseID.shotType == ShotType::SequenceEntry) {
-        if (!findJob(parseID.sequenceEntryID.seqID, seqJob)) {
-            //Error: SequenceID not found
-            playJobStatus.status = EngineJobStatus::NotFound;
-            return playJobStatus;
-        }
-        seqJob->sequenceResult->addShotResult(parseID.sequenceEntryID.seqIndex, playJobStatus.sid, playJobStatus.status);
-    }
 
     std::shared_ptr<EventEngineJob> parseJob;
     std::shared_ptr<Shot> shot;
     std::shared_ptr<EventEngineDependencyTree> tree;
     
-    if (parseID.shotType == ShotType::Single 
-        || parseID.shotType == ShotType::SequenceEntry 
-        || parseID.shotType == ShotType::SingleUndocumented) {
-
-        // Keep the lookup atomic with respect to the scheduler moving the parse
-        // job between its queued, running, and completed registries.
-        std::unique_lock<std::mutex> jobLock(jobMutex);
-        if (!findJob(parseID, parseJob)) {
-            // Error: ParseID not found
+    {
+        // Parse IDs compare by timestamp. A string round trip loses sequence
+        // metadata, so use the registered parse for both the shot and admission.
+        std::lock_guard lock(jobMutex);
+        const bool found = findJob(key, parseJob);
+        const auto parseID = found ? jobMetadata.find(EngineJobID(key))->first.pid : key;
+        playJobStatus.sid = ShotID::generateUniqueID(parseID, source);
+        if (!found) {
+            // The parse cache can evict an accepted row before its play request.
+            // Only settle a matching, still unplayed parse owned by this scheduler.
+            std::shared_ptr<SequenceJob> owner;
+            const auto& entry = parseID.sequenceEntryID;
+            if (parseID.shotType == ShotType::SequenceEntry &&
+                getActiveSequenceJob(entry.seqID, owner) && owner->accept(playJobStatus.sid)) {
+                owner->sequenceResult->shots.erase(entry.seqIndex);
+                owner->settle(playJobStatus.sid, EngineJobStatus::Canceled, true);
+                owner->sequenceResult->outcomes.at(entry.seqIndex).reason = "Parse no longer available";
+                completeSequenceJob(owner);
+            }
             playJobStatus.status = EngineJobStatus::NotFound;
             return playJobStatus;
         }
-
-        parseJob->getShot(shot);
-        parseJob->getDependencies(tree);
     }
 
-    // play(playJobStatus.sid, shot);
-
-    //Make play job
+    parseJob->getDependencies(tree);
+    parseJob->getShot(shot);
+    auto metadata = readMetadata(shot);
     EngineJobID jobID(playJobStatus.sid);
     auto job = std::make_shared<LocalEventEngineJob>(jobID, shot, localDeviceID);
     job->setDependencies(tree);
-    if (parseJob != 0) {
-        job->setMissingTargets(parseJob->getMissingTargetIDs());
-        //Resolved post-processing requests are owned by the engine that parsed the
-        //shot (see LocalEventEngine::resolvePostProcessRequests). Play is always
-        //assigned to that same engine, so the PlayComplete dispatch reads them
-        //directly off the engine — no scheduler-side stash and no play-job copy.
-    }
+    job->setMissingTargets(parseJob->getMissingTargetIDs());
+    //Resolved post-processing requests are owned by the engine that parsed the
+    //shot (see LocalEventEngine::resolvePostProcessRequests). Play is always
+    //assigned to that same engine, so the PlayComplete dispatch reads them
+    //directly off the engine — no scheduler-side stash and no play-job copy.
 
-    addJob(job);
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    if (localDevice) localDevice->getPostProcessingManager(manager);
+    auto origin = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(manager);
+    std::lock_guard lock(jobMutex);
+    if (jobID.pid.shotType == ShotType::SequenceEntry) {
+        std::shared_ptr<SequenceJob> owner;
+        if (!getActiveSequenceJob(jobID.pid.sequenceEntryID.seqID, owner) || !owner->accept(jobID)) {
+            playJobStatus.status = EngineJobStatus::Canceled;
+            return playJobStatus;
+        }
+    }
+    metadata.owner = localDeviceID;
+    if (origin) metadata.admission = origin->nextAdmission();
+    enqueueJob(jobID, job, std::move(metadata));
 
     return playJobStatus;
 }
 
-void LocalEventEngineScheduler::distributePostProcessing(const std::vector<PostProcessRequest>& requests,
+bool LocalEventEngineScheduler::needsLocalSnapshot(const std::vector<PostProcessRequest>& requests) const
+{
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    if (!localDevice || !localDevice->getPostProcessingManager(manager)) return false;
+    auto local = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(manager);
+    if (!local) return false;
+    for (const auto& request : requests) {
+        if (request.target().device().deviceID() == localDeviceID &&
+            local->isIsolatedTarget(request.target().name())) return true;
+    }
+    return false;
+}
+
+std::vector<STI::Engine::PostProcessAdmission> LocalEventEngineScheduler::distributePostProcessing(const std::vector<PostProcessRequest>& requests,
                                                          const std::shared_ptr<EventEngineDependencyTree>& tree,
                                                          const ShotID& shotID, const STI::Device::DeviceID& jobOwnerID)
 {
-    //Tree-routed dispatch: for each request, deliver locally, deliver to a
-    //directly-owned target, or forward the per-branch sublist to the owned branch
-    //that leads to the target. Each hop repeats the same routing with the same tree,
-    //to arbitrary depth (mirrors how parse distributes events). Every delivered
-    //requestPostProcessing only enqueues and returns, so this is thin per hop.
-    if (tree == 0 || localDevice == 0) {
-        return;
-    }
+    using Admission = PostProcessAdmission;
+    std::vector<Admission> results(requests.size(), Admission::Unreachable);
+    if (!localDevice) return results;
 
     std::shared_ptr<STI::Device::DeviceCollection> collection;
     localDevice->getCollection(collection);
+    std::shared_ptr<STI::Device::PostProcessingManager> manager;
+    localDevice->getPostProcessingManager(manager);
 
-    std::shared_ptr<STI::Device::PostProcessingManager> localManager;
-    localDevice->getPostProcessingManager(localManager);
-
-    //Requests bound for deeper devices, grouped by the directly-owned branch to forward to.
-    std::map<DeviceID, std::vector<PostProcessRequest>> branchSublists;
-
-    for (auto& request : requests) {
-        const DeviceID targetID = request.target().device().deviceID();
-        const std::string targetName = request.target().name();
-
-        if (targetID == localDeviceID) {
-            //Target is this device: deliver to the local PostProcessingManager.
-            if (localManager != 0) {
-                localManager->requestPostProcessing(targetName, shotID, jobOwnerID, request.options());
+    auto origin = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(manager);
+    std::shared_ptr<SequenceInputs> inputs;
+    AnalysisCursor admission;
+    if (jobOwnerID == localDeviceID) {
+        std::lock_guard lock(jobMutex);
+        std::shared_ptr<SequenceJob> job;
+        if (auto it = jobMetadata.find(EngineJobID(shotID));
+            it != jobMetadata.end() && sameAnalysisDevice(jobOwnerID, localDeviceID))
+            admission = it->second.admission;
+        if (shotID.parseID.shotType == ShotType::SequenceEntry &&
+            getActiveSequenceJob(shotID.parseID.sequenceEntryID.seqID, job)) inputs = job->inputs;
+    }
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        auto request = requests[i];
+        const auto target = request.target().device().deviceID();
+        if (admission.order) {
+            auto& route = request.identity.preview;
+            route.cursor = admission;
+            if (route.target.empty()) route.target = target;
+        }
+        // Resolve retries against the original invocation before registering
+        // any metadata, even when the caller supplies an explicit ID.
+        const bool registerAtOwner = inputs && origin;
+        if (inputs) {
+            auto ledger = inputs->collection(request.target());
+            if (!registerAtOwner) ledger->expect(shotID, request);
+            request.identity.collection = ledger;
+        }
+        if (target == localDeviceID) {
+            if (origin) {
+                results[i] = origin->admit({request.target().name(), shotID, jobOwnerID,
+                                            request.options(), request.identity}, &request);
+            } else if (manager) {
+                results[i] = manager->admit(request.target().name(), shotID, jobOwnerID,
+                                            request.options(), request.identity);
             }
             continue;
         }
 
+        // Capture the routing inputs by value. No scheduler, play job or engine
+        // pointer may escape into the owner's asynchronous handoff.
         DeviceID branch;
-        if (!tree->getBranchToTarget(localDeviceID, targetID, branch)) {
-            //Unroutable: the tree should always contain a route (resolve used the same
-            //lookup). Best-effort log; never throws or blocks (decision: log-only).
-            localDevice->log() << "PostProcessing: no route from '" << localDeviceID.getID()
-                               << "' to target '" << targetID.getID() << "' for shot " << shotID.print() << "\n";
-            continue;
+        STI::Device::LocalPostProcessingManager::Delivery deliver;
+        std::shared_ptr<STI::Device::Device> direct;
+        // V3 receipts need a direct owner-to-analysis route. A tree hop
+        // through an older scheduler would silently drop the collection.
+        const bool partner = inputs && collection && collection->get(target, direct) && direct &&
+            !std::dynamic_pointer_cast<STI::Device::LocalDevice>(direct);
+        if (partner || (tree && tree->getBranchToTarget(localDeviceID, target, branch))) {
+            if (partner) branch = target;
+            deliver = [collection, branch, target, source = request, tree, shotID, jobOwnerID, router = origin.get()]
+                      (const PostProcessIdentity& identity) {
+                auto request = STI::Device::LocalPostProcessingManager::routedRequest(source, identity);
+                std::shared_ptr<STI::Device::Device> device;
+                if (!collection || !collection->get(branch, device) || !device) return Admission::Unreachable;
+                if (branch == target) {
+                    std::shared_ptr<STI::Device::PostProcessingManager> destination;
+                    if (!device->getPostProcessingManager(destination) || !destination) return Admission::Unreachable;
+                    if (router && !identity.collection.expired() &&
+                        !std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(destination)) {
+                        auto peer = std::dynamic_pointer_cast<STI::Device::SequencePeer>(destination);
+                        if (peer && peer->supportsSequences())
+                            return router->forwardCollected(peer, shotID, jobOwnerID, request);
+                        if (auto ledger = identity.collection.lock())
+                            ledger->settle(shotID, identity.requestId, nullptr, "Peer lacks sequence support");
+                    }
+                    return destination->admit(request.target().name(), shotID, jobOwnerID,
+                                              request.options(), request.identity);
+                }
+                if (!std::dynamic_pointer_cast<STI::Device::LocalDevice>(device)) {
+                    if (auto ledger = identity.collection.lock())
+                        ledger->settle(shotID, identity.requestId, nullptr, "Collection needs a direct partner");
+                }
+                std::shared_ptr<EventEngineScheduler> scheduler;
+                if (!device->getEngineScheduler(scheduler) || !scheduler) return Admission::Unreachable;
+                auto reply = scheduler->distributePostProcessing({request}, tree, shotID, jobOwnerID);
+                return reply.size() == 1 ? reply.front() : Admission::Unreachable;
+            };
         }
 
-        if (branch == targetID) {
-            //Directly owned: deliver straight to the target's PostProcessingManager
-            //(a RemotePostProcessingManager CORBA call when the target is remote).
-            std::shared_ptr<STI::Device::Device> device;
-            std::shared_ptr<STI::Device::PostProcessingManager> ppm;
-            if (collection != 0 && collection->get(targetID, device) && device != 0
-                && device->getPostProcessingManager(ppm) && ppm != 0) {
-                ppm->requestPostProcessing(targetName, shotID, jobOwnerID, request.options());
-            }
-            else {
-                localDevice->log() << "PostProcessing: directly-owned target '" << targetID.getID()
-                                   << "' is unreachable for shot " << shotID.print() << "\n";
-            }
+        if (jobOwnerID == localDeviceID && origin) {
+            results[i] = origin->forward({request.target().name(), shotID, jobOwnerID,
+                                          request.options(), request.identity}, std::move(deliver),
+                                          &request);
         }
-        else {
-            //Deeper in the tree: forward to the owned branch that leads to the target.
-            branchSublists[branch].push_back(request);
+        else if (deliver) {
+            try {
+                results[i] = deliver(request.identity);
+            }
+            catch (...) {
+                // Propagate the failed hop to the owner for settlement.
+            }
         }
     }
-
-    //Forward each branch sublist to that branch's scheduler (recursive RPC; a
-    //RemoteEventEngineScheduler when the branch is remote).
-    for (auto& entry : branchSublists) {
-        std::shared_ptr<STI::Device::Device> device;
-        std::shared_ptr<EventEngineScheduler> sched;
-        if (collection != 0 && collection->get(entry.first, device) && device != 0
-            && device->getEngineScheduler(sched) && sched != 0) {
-            sched->distributePostProcessing(entry.second, tree, shotID, jobOwnerID);
-        }
-        else {
-            localDevice->log() << "PostProcessing: branch '" << entry.first.getID()
-                               << "' is unreachable for forwarding for shot " << shotID.print() << "\n";
-        }
-    }
+    return results;
 }
 
 // void LocalEventEngineScheduler::play(const ShotID& shotID, const std::shared_ptr<Shot>& shot)
@@ -757,6 +821,99 @@ void LocalEventEngineScheduler::distributePostProcessing(const std::vector<PostP
 // }
 
 
+// Name lookup and device calls always run outside jobMutex. Sequence targets
+// need not participate in the last shot's dependency tree.
+void LocalEventEngineScheduler::resolveAnalysis(std::vector<SequenceAnalysis>& requests) const
+{
+    if (requests.empty()) return;
+    std::set<DeviceID> devices;
+    std::shared_ptr<STI::Device::DeviceCollection> collection;
+    localDevice->getCollection(collection);
+    if (collection) collection->getIDs(devices);
+    devices.insert(localDeviceID);
+    auto resolve = [&](PostProcessTarget& target) {
+        if (!target.isAbstract()) return;
+        const DeviceID* match = nullptr;
+        for (const auto& id : devices) {
+            if (id.getName() != target.device().name()) continue;
+            if (match) return; // ambiguous
+            match = &id;
+        }
+        if (match) target = PostProcessTarget(RawEventTargetDevice(*match), target.name());
+    };
+    for (auto& request : requests) {
+        resolve(request.target);
+        if (request.collect) resolve(*request.collect);
+    }
+}
+
+void LocalEventEngineScheduler::dispatchAnalysis(const PendingUpdate& update)
+{
+    using namespace STI::Device;
+    auto origin = std::dynamic_pointer_cast<LocalPostProcessingManager>(analysisOrigin.lock());
+    const auto& requests = update.finalized ? update.finalized->analysis : update.recipients;
+    for (auto invocation : requests) {
+        auto destination = origin;
+        std::shared_ptr<STI::Device::Device> partner;
+        const auto& target = invocation.request.target.device();
+        auto& route = invocation.preview;
+        route.cursor = update.finalized ? update.finalized->admission : update.admission;
+        if (target.isAbstract()) route.diagnostic = "Missing or ambiguous device " + target.name();
+        else route.target = target.deviceID();
+        DeviceID selected = localDeviceID;
+        if (target.isAbstract()) {
+            if (invocation.error.empty()) invocation.error = "Missing or ambiguous device " + target.name();
+        }
+        else if (target.deviceID() != localDeviceID) {
+            auto collection = analysisDevices.lock();
+            std::shared_ptr<STI::Device::Device> device;
+            std::shared_ptr<PostProcessingManager> manager;
+            if (collection && collection->get(target.deviceID(), device) && device) {
+                try { selected = device->getID(); }
+                catch (...) { route.diagnostic = "Unable to confirm sequence destination"; }
+                if (!std::dynamic_pointer_cast<LocalDevice>(device)) partner = device;
+                else if (device->getPostProcessingManager(manager))
+                    destination = std::dynamic_pointer_cast<LocalPostProcessingManager>(manager);
+                else destination.reset();
+            } else destination.reset();
+            if (!destination) {
+                destination = origin;
+                if (invocation.error.empty()) invocation.error = "Sequence target device unavailable locally or through partners";
+            }
+        }
+        if (!target.isAbstract()) {
+            if (!sameAnalysisDevice(route.target, selected))
+                route.diagnostic = "Unavailable or conflicting sequence destination";
+            else route.target = selected;
+        }
+        // Report acquisition even for targets without an onEntry hook.
+        for (const auto& event : update.progress) {
+            auto progress = std::make_shared<SequenceAnalysisUpdateMessage>(DeviceTrace(localDeviceID));
+            progress->owner = localDeviceID;
+            progress->seqid = event.seqid;
+            progress->requestId = invocation.requestId;
+            progress->targetName = invocation.request.target.name();
+            progress->finished = event.finished;
+            progress->total = event.total;
+            if (invocation.request.collect) progress->collection = "requested";
+            try {
+                auto preview = std::make_shared<AnalysisPreviewMessage>(DeviceTrace(localDeviceID));
+                preview->state = *progress;
+                preview->route = route;
+                preview->key = invocation.request.key;
+                sendMessage(progress);
+                sendMessage(preview);
+            }
+            catch (...) { /* A display failure must not interrupt dispatch. */ }
+        }
+        if (!destination) continue;
+        if (update.finalized)
+            destination->enqueueSequence(update.finalized->sequenceResult, localDeviceID, invocation, partner);
+        else if (invocation.error.empty())
+            for (const auto& event : update.progress) destination->enqueueProgress(event, invocation, partner);
+    }
+}
+
 AddSequenceStatus LocalEventEngineScheduler::addSequence(const std::shared_ptr<Sequence>& sequence, const EngineJobSourceID& source)
 {
     AddSequenceStatus addSequenceStatus;
@@ -768,13 +925,35 @@ AddSequenceStatus LocalEventEngineScheduler::addSequence(const std::shared_ptr<S
     }
     addSequenceStatus.status = EngineJobStatus::New;
 
-    sequence->shotConfig.shotType = ShotType::Sequence;
-    sequence->shotConfig.jobSourceID = source;
-
-    auto result = std::make_shared<SequenceResult>(addSequenceStatus.seqid, sequence);
-
-    if (persistenceManager != 0) {
-        persistenceManager->addSequence(result);
+    // Neither caller edits nor incremental repository updates may settle owner rows.
+    std::shared_ptr<SequenceResult> result;
+    try {
+        result = SequenceResult(addSequenceStatus.seqid, sequence).copy();
+    }
+    catch (const std::invalid_argument&) {
+        addSequenceStatus.status = EngineJobStatus::Canceled;
+        return addSequenceStatus;
+    }
+    std::call_once(analysisInitialized, [this] {
+        std::shared_ptr<STI::Device::PostProcessingManager> manager;
+        std::shared_ptr<STI::Device::DeviceCollection> collection;
+        localDevice->getPostProcessingManager(manager);
+        localDevice->getCollection(collection);
+        analysisOrigin = manager;
+        analysisDevices = collection;
+    });
+    auto declarations = sequence->sequenceAnalysis;
+    resolveAnalysis(declarations);
+    std::vector<SequenceInvocation> analysis;
+    mergeAnalysis(analysis, declarations, "submission");
+    result->sequence->shotConfig.shotType = ShotType::Sequence;
+    result->sequence->shotConfig.jobSourceID = source;
+    std::shared_ptr<SequenceInputs> inputs;
+    if (auto local = std::dynamic_pointer_cast<LocalPersistenceManager>(persistenceManager)) {
+        inputs = local->beginSequenceInputs(*result, persistenceManager);
+    }
+    if (persistenceManager) {
+        persistenceManager->addSequence(result->copy());
     }
 
     //Make sequence job
@@ -782,7 +961,9 @@ AddSequenceStatus LocalEventEngineScheduler::addSequence(const std::shared_ptr<S
     jobID.seqid = addSequenceStatus.seqid;
     jobID.type = EventEngineJobType::Sequence;
 
-    auto job = std::make_shared<SequenceJob>(jobID, localDeviceID, sequence, result);
+    auto job = std::make_shared<SequenceJob>(jobID, localDeviceID, result->sequence, result);
+    job->analysis = std::move(analysis);
+    job->inputs = std::move(inputs);
     addSequenceJob(job);
 
     return addSequenceStatus;
@@ -794,11 +975,14 @@ void LocalEventEngineScheduler::addSequenceJob(const std::shared_ptr<SequenceJob
     std::unique_lock<std::mutex> jobLock(jobMutex);
 
     if (job != 0) {
+        if (auto origin = std::dynamic_pointer_cast<STI::Device::LocalPostProcessingManager>(analysisOrigin.lock()))
+            job->admission = origin->nextAdmission();
         queuedSequenceJobs.add(job->jobID, job);
 
         auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
         message->toQueuedList(job);
-        sendMessage(message);
+        pendingUpdates.push_back({std::move(message)});
+        completeSequenceJob(job);
     }
 
     jobCondition.notify_all();
@@ -806,181 +990,208 @@ void LocalEventEngineScheduler::addSequenceJob(const std::shared_ptr<SequenceJob
 
 void LocalEventEngineScheduler::closeSequence(const SequenceID& seqid)
 {
-    std::unique_lock<std::mutex> jobLock(jobMutex);
-
-    if (currentSequenceJob != 0 && currentSequenceJob->jobID.seqid == seqid) {
-        //close current sequence job
-        currentSequenceJob->close();
-
-        auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-        message->toRunningList(currentSequenceJob);
-        sendMessage(message);        
-    }
-    else {
-        //attempt to find sequence job in queue and close it
-        std::set<EngineJobID> allSequenceJobsIDs;
-        queuedSequenceJobs.getKeys(allSequenceJobsIDs);
-        std::shared_ptr<SequenceJob> job;
-        
-        for (auto& jobID : allSequenceJobsIDs) {
-            if (jobID.seqid == seqid && queuedSequenceJobs.get(jobID, job) && job != 0) {
-                //found sequence job
-                job->close();
-
-                auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-                message->toCompleteList(job);
-                sendMessage(message);      
-                
-                break;
-            }
-        }
-    }
-
-    jobCondition.notify_all();
+    std::lock_guard lock(jobMutex);
+    std::shared_ptr<SequenceJob> job;
+    if (!getActiveSequenceJob(seqid, job)) return;
+    job->close();
+    completeSequenceJob(job);
 }
 
 void LocalEventEngineScheduler::cancelSequence(const SequenceID& seqid)
 {
-    std::unique_lock<std::mutex> jobLock(jobMutex);
-
-    if (currentSequenceJob != 0 && currentSequenceJob->jobID.seqid == seqid) {
-        //cancel current sequence job
-        currentSequenceJob->cancel();
-
-        //cancel all running jobs
-        std::set<EngineJobID> jobIDs;
-        runningJobs.getKeys(jobIDs);
-        for (auto& jobID : jobIDs) {
-            SequenceID jobSeqID;
-            if (getSequenceIDForJob(jobID, jobSeqID) && jobSeqID == seqid) {
-                _cancelJob(jobID);
-            }
-        }
-
-        //Message: Job complete
-        auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-        message->toCompleteList(currentSequenceJob);
-        sendMessage(message);
-    }
-    else {
-        //attempt to find sequence job in queue and cancel it
-        std::set<EngineJobID> allSequenceJobsIDs;
-        queuedSequenceJobs.getKeys(allSequenceJobsIDs);
+    std::vector<std::pair<EngineJobID, std::shared_ptr<EventEngineJob>>> active;
+    {
+        std::lock_guard lock(jobMutex);
         std::shared_ptr<SequenceJob> job;
-        
-        for (auto& jobID : allSequenceJobsIDs) {
-            if (jobID.seqid == seqid && queuedSequenceJobs.get(jobID, job) && job != 0) {
-                //found sequence job
-                job->cancel();
+        if (!getActiveSequenceJob(seqid, job) || job->sequenceResult->canceled) return;
+        job->cancel();
 
-                //Message: Job complete
-                auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-                message->toCompleteList(job);
-                sendMessage(message);
-
-                break;
+        std::set<EngineJobID> ids;
+        queuedJobs.getKeys(ids);
+        for (const auto& id : ids) {
+            if (job->isMemberOfSequence(id)) _cancelJob(id);
+        }
+        ids.clear();
+        runningJobs.getKeys(ids);
+        for (const auto& id : ids) {
+            std::shared_ptr<EventEngineJob> worker;
+            if (job->isMemberOfSequence(id) && runningJobs.get(id, worker)) {
+                if (auto local = std::dynamic_pointer_cast<LocalEventEngineJob>(worker); local && local->attempt)
+                    local->attempt->withdraw(id.type);
+                active.emplace_back(id, worker);
             }
         }
+        completeSequenceJob(job);
     }
-
-    jobCondition.notify_all();
+    // A stop may invoke device code. The worker still owns completion and save.
+    for (const auto& [id, worker] : active) {
+        std::shared_ptr<EventEngineManager> manager;
+        if (getManager(id, manager)) manager->abortJob(worker);
+    }
 }
 
-ParseJobStatus LocalEventEngineScheduler::parse(const std::shared_ptr<Shot>& shot, const SequenceID& sequenceID)
+ParseJobStatus LocalEventEngineScheduler::parse(const std::shared_ptr<Shot>& shot, const SequenceID& id)
 {
-    SequenceEntryID sequenceEntryID;
-    sequenceEntryID.seqID = sequenceID;
-    std::shared_ptr<SequenceJob> seqJob;
-
-    if (!findJob(sequenceID, seqJob)) {
-        ParseJobStatus parseJobStatus;
-        parseJobStatus.status = EngineJobStatus::NotFound;
-        return parseJobStatus;
-    }
-
-    sequenceEntryID.seqIndex = seqJob->sequenceResult->append(EngineJobStatus::New);
-
-    return parse(shot, sequenceEntryID);
+    return submitEntry(shot, SequenceEntryID(id, SequenceIndex(0, 0)), true);
 }
 
-ParseJobStatus LocalEventEngineScheduler::parse(const std::shared_ptr<Shot>& shot, const SequenceEntryID& sequenceEntryID)
+ParseJobStatus LocalEventEngineScheduler::parse(const std::shared_ptr<Shot>& shot, const SequenceEntryID& entry)
 {
-    ParseJobStatus parseJobStatus;
-    parseJobStatus.status = EngineJobStatus::New;
-    parseJobStatus.pid = ParseID::generateUniqueID(shot->getShotConfig().jobSourceID, sequenceEntryID);
+    return submitEntry(shot, entry, false);
+}
 
-    // if (shot != 0) {
-    //     parseJobStatus.pid.shotConfig = shot->getShotConfig();
-    // }
+ParseJobStatus LocalEventEngineScheduler::submitEntry(const std::shared_ptr<Shot>& shot, SequenceEntryID entry, bool append)
+{
+    ParseJobStatus result;
+    result.status = EngineJobStatus::Canceled;
+    if (!shot) return result;
+    std::shared_ptr<RawEventGroup> root;
+    shot->getRootEventGroup(root);
+    std::set<ParsedVar> overrides;
+    collectOverrides(root, overrides);
+    ShotMetadata metadata{shot->getShotConfig(), {}};
+    collectAnalysis(root, metadata.declarations);
+    resolveAnalysis(metadata.declarations);
+    if (root) metadata.overrides = root->getOverwrittenVars();
+    auto source = metadata.config.jobSourceID;
 
-    // parseJobStatus.pid.shotType = ShotType::Sequence;
-    // parseJobStatus.pid.sequenceEntryID = sequenceEntryID;
-
-    auto job = std::make_shared<LocalEventEngineJob>(parseJobStatus.pid, shot, localDeviceID);
-
-    std::shared_ptr<SequenceResult> sequenceResult;
-    if (persistenceManager != 0 && persistenceManager->getSequenceResult(sequenceEntryID.seqID, sequenceResult)) {
-        //sequence found
-
-        if (sequenceResult->sequence->type == STI::Engine::SequenceType::Closed && 
-            sequenceResult->sequence->sequenceTable.count(sequenceEntryID.seqIndex) == 0) {
-            //Error: Sequence entry not found in sequence table
-            
-            job->addMessage(ParsingMessageType::Error, 10, "Invalid sequence entry")
-                << "Tried to parse a sequence entry with invalid index: \n"
-                << sequenceEntryID.seqIndex.print() << "\n"
-                << "This entry does not appear in the shot table for this sequence.\n";
+    std::lock_guard lock(jobMutex);
+    std::shared_ptr<SequenceJob> owner;
+    if (!getActiveSequenceJob(entry.seqID, owner)) {
+        result.status = EngineJobStatus::NotFound;
+        return result;
+    }
+    if (owner->sealed()) return result;
+    try {
+        if (append) {
+            if (owner->sequence->type != SequenceType::Open) return result;
+            entry.seqIndex = owner->sequenceResult->append(EngineJobStatus::New, overrides);
+        }
+        else if (owner->sequence->type == SequenceType::Open &&
+                 !owner->sequence->sequenceTable.contains(entry.seqIndex)) {
+            owner->sequence->addEntry(entry.seqIndex, copySequenceOverrides(overrides));
+            owner->sequenceResult->status[entry.seqIndex] = EngineJobStatus::New;
         }
     }
-    else {
-        //sequence not found
-        job->addMessage(ParsingMessageType::Error, 11, "Sequence not found")
-            << "Attempted to add shot [" << parseJobStatus.pid.print() << "]"
-            << " with shot table index " << sequenceEntryID.seqIndex.print()
-            << " to sequence [" << sequenceEntryID.seqID.print() << "].\n"
-            << "This sequence does not exist.\n";
+    catch (const std::invalid_argument&) {
+        return result;
     }
+    result.pid = ParseID::generateUniqueID(source, entry);
+    auto job = std::make_shared<LocalEventEngineJob>(result.pid, shot, localDeviceID);
+    if (!owner->accept(result.pid)) return result;
+    metadata.owner = localDeviceID;
+    enqueueJob(result.pid, job, std::move(metadata));
+    result.status = EngineJobStatus::New;
+    return result;
+}
 
-    // parseJob(job);
-    addJob(job);
+LocalEventEngineScheduler::ShotMetadata LocalEventEngineScheduler::readMetadata(const std::shared_ptr<Shot>& shot)
+{
+    ShotMetadata metadata;
+    if (shot) {
+        metadata.config = shot->getShotConfig();
+        std::shared_ptr<RawEventGroup> root;
+        shot->getRootEventGroup(root);
+        if (root) metadata.overrides = root->getOverwrittenVars();
+    }
+    return metadata;
+}
 
-    return parseJobStatus;
+void LocalEventEngineScheduler::waitForSettlement(const EngineJobID& id) const
+{
+    // stop() changes engine state before the worker finishes. Only removal
+    // from both registries acknowledges completion, even after history eviction.
+    std::unique_lock lock(jobMutex);
+    jobCondition.wait(lock, [&] { return !queuedJobs.contains(id) && !runningJobs.contains(id); });
 }
 
 void LocalEventEngineScheduler::addJob(const std::shared_ptr<EventEngineJob>& newJob)
 {
-    std::unique_lock<std::mutex> jobLock(jobMutex);
-        
-    if (newJob != 0) {
-        queuedJobs.add(newJob->getJobID(), newJob);
-        markSequenceJobSubmitted(newJob->getJobID());
+    if (!newJob) return;
+    std::shared_ptr<Shot> shot;
+    newJob->getShot(shot);
+    auto metadata = readMetadata(shot);
+    const auto id = newJob->getJobID();
+    metadata.owner = newJob->getJobOwner();
+    metadata.engine = newJob->getEngineID();
+    metadata.status = newJob->getStatus();
+    metadata.parsing.setCounts(newJob->getParsingMessages());
+    metadata.playing.setCounts(newJob->getPlayMessages());
+    std::lock_guard lock(jobMutex);
+    enqueueJob(id, newJob, std::move(metadata));
+}
 
-        auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-        message->toQueuedList(newJob);
-        sendMessage(message);
-    }
-
+void LocalEventEngineScheduler::enqueueJob(const EngineJobID& id, const std::shared_ptr<EventEngineJob>& job,
+                                           ShotMetadata metadata)
+{
+    if (id.type == EventEngineJobType::Sequence) return;
+    const auto status = metadata.status;
+    if (!jobMetadata.emplace(id, std::move(metadata)).second) return;
+    queuedJobs.add(id, job);
+    queueJobUpdate(id, EventEngineJobList::Queued, status);
     jobCondition.notify_all();
+}
+
+// Capture transitions from scheduler-owned data only. Running uses the counts
+// at admission, before the worker can append to either message vector.
+void LocalEventEngineScheduler::queueJobUpdate(const EngineJobID& id, EventEngineJobList list, EngineJobStatus status)
+{
+    ++schedulingRevision;
+    auto& metadata = jobMetadata.at(id);
+    metadata.status = status;
+    auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID, list);
+    message->jobID = id;
+    message->jobOwner = metadata.owner;
+    message->jobStatus = status;
+    message->engineID = metadata.engine;
+    message->shotConfig = metadata.config;
+    message->overwrittenVars = metadata.overrides;
+    message->parsingMessageCount = metadata.parsing;
+    message->playingMessageCount = metadata.playing;
+    pendingUpdates.push_back({std::move(message)});
 }
 
 void LocalEventEngineScheduler::cancelAll()
 {
-    // std::unique_lock<std::mutex> jobLock(jobMutex);
+    std::vector<std::pair<EngineJobID, std::shared_ptr<EventEngineJob>>> active;
+    {
+        std::lock_guard lock(jobMutex);
+        // Seal every owner before settling its queued entries. Keep the lock
+        // through retirement so releasing priority cannot expose a captured
+        // play. Each terminal update invalidates unlocked policy checks.
+        std::set<EngineJobID> sequences, queued, runningIDs;
+        queuedSequenceJobs.getKeys(sequences);
+        if (currentSequenceJob) sequences.insert(currentSequenceJob->jobID);
+        for (const auto& id : sequences) {
+            std::shared_ptr<SequenceJob> owner;
+            if (getActiveSequenceJob(id.seqid, owner)) owner->cancel();
+        }
 
-    std::set<EngineJobID> ids;
-    
-    queuedJobs.getKeys(ids);
-    for (auto& jobID : ids) {
-        _cancelJob(jobID);
+        runningJobs.getKeys(runningIDs);
+        for (const auto& id : runningIDs) {
+            std::shared_ptr<EventEngineJob> worker;
+            if (!runningJobs.get(id, worker)) continue;
+            if (auto local = std::dynamic_pointer_cast<LocalEventEngineJob>(worker); local && local->attempt)
+                local->attempt->withdraw(id.type);
+            // A participating scheduler has no local owner to record the cancellation.
+            if (id.type == EventEngineJobType::Parse && id.pid.shotType == ShotType::SequenceEntry &&
+                !sequences.contains(EngineJobID(id.pid.sequenceEntryID.seqID)))
+                jobMetadata.at(id).parseWithdrawn = true;
+            active.emplace_back(id, worker);
+        }
+
+        queuedJobs.getKeys(queued);
+        for (const auto& id : queued) _cancelJob(id);
+        // Idle plans have no worker or queued entry to trigger finalization.
+        for (const auto& id : sequences) {
+            std::shared_ptr<SequenceJob> owner;
+            if (getActiveSequenceJob(id.seqid, owner)) completeSequenceJob(owner);
+        }
     }
-
-    ids.clear();
-    
-    runningJobs.getKeys(ids);
-    for (auto& jobID : ids) {
-        _cancelJob(jobID);
+    for (const auto& [id, worker] : active) {
+        std::shared_ptr<EventEngineManager> manager;
+        if (getManager(id, manager)) manager->abortJob(worker);
     }
-
     stopAll();
 }
 
@@ -1004,23 +1215,13 @@ void LocalEventEngineScheduler::stopAll()
 void LocalEventEngineScheduler::clearAll()
 {
     std::set<EngineID> ids;
-    std::shared_ptr<EventEngineManager> manager;
-    std::shared_ptr<LocalEventEngine> engine;
     engineManagers.getKeys(ids);
-
-    for (auto& id : ids) {
-        if (engineManagers.get(id, manager) && (manager != 0)) {
-            manager->getEngine(engine);
-            if (engine != 0) {
-                engine->clear();
-            }
-        }
-    }
+    for (const auto& id : ids) clearEngine(id);
 }
 
 std::set<EngineJobID> LocalEventEngineScheduler::getJobIDs(const EventEngineJobList& jobListType) const
 {
-    // std::unique_lock<std::mutex> jobLock(jobMutex);
+    std::lock_guard lock(jobMutex);
 
     std::set<EngineJobID> jobIDs;
     std::set<EngineJobID> seqJobIDs;
@@ -1087,83 +1288,85 @@ std::vector<std::shared_ptr<EventEngineJob>> LocalEventEngineScheduler::getJobs(
 
 bool LocalEventEngineScheduler::getJob(const EngineJobID& id, std::shared_ptr<EventEngineJob>& job) const
 {
-    return findJob(id.pid, job);
+    std::shared_ptr<EventEngineJob> found;
+    {
+        std::lock_guard lock(jobMutex);
+        if (id.type == EventEngineJobType::Parse) findJob(id.pid, found);
+        if (id.type == EventEngineJobType::Play) findJob(id.sid, found);
+    }
+    if (!found) return false;
+    job = std::move(found);
+    return true;
 }
 
 void LocalEventEngineScheduler::cancelJob(const EngineJobID& jobID)
 {
-    // std::unique_lock<std::mutex> jobLock(jobMutex);
-    _cancelJob(jobID);
+    if (jobID.type == EventEngineJobType::Sequence) return cancelSequence(jobID.seqid);
+    std::shared_ptr<EventEngineJob> job;
+    {
+        std::lock_guard lock(jobMutex);
+        if (!runningJobs.get(jobID, job)) return _cancelJob(jobID);
+        if (auto local = std::dynamic_pointer_cast<LocalEventEngineJob>(job); local && local->attempt)
+            local->attempt->withdraw(jobID.type);
+        // The worker may already have selected jobComplete before we reach abortJob.
+        // Keep the request until removal from runningJobs under this same lock.
+        const auto& id = jobMetadata.find(jobID)->first;
+        if (id.type == EventEngineJobType::Parse && id.pid.shotType == ShotType::SequenceEntry) {
+            jobMetadata.at(id).parseWithdrawn = true;
+        }
+    }
+    std::shared_ptr<EventEngineManager> manager;
+    if (getManager(jobID, manager)) manager->abortJob(job);
 }
 
-void LocalEventEngineScheduler::_cancelJob(const EngineJobID& jobID)
+// Queued jobs have no worker to acknowledge cancellation.
+void LocalEventEngineScheduler::_cancelJob(const EngineJobID& key)
 {
     std::shared_ptr<EventEngineJob> job;
-    std::shared_ptr<EventEngineJob> archivedJob;
-    bool archivedJobValid = false;
-    std::shared_ptr<EventEngineManager> manager;
-
-    if (runningJobs.get(jobID, job) && job != 0) {
-
-        if (getManager(job, manager)) {
-            manager->abortJob();
-        }
-
-        runningJobs.remove(jobID);
-        job->markCancelled();
-        updateSequenceJobStatus(jobID, EngineJobStatus::Canceled);
-
-        
-        if (jobID.type == EventEngineJobType::Parse) {
-            archivedJobValid = completedParseJobs.addAndRemove(jobID, job, archivedJob);
-        }
-        else if (jobID.type == EventEngineJobType::Play) {
-            archivedJobValid = completedPlayJobs.addAndRemove(jobID, job, archivedJob);
-        }
-        else if (jobID.type == EventEngineJobType::Sequence) {
-            //should not reach here - sequence jobs handled separately
-        }
-        // archivedJobValid = completedJobs.addAndRemove(jobID, job, archivedJob);
-
-        //Message: Job complete
-        auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-        message->toCompleteList(job);
-        sendMessage(message);
-    }
-    
-    if (queuedJobs.get(jobID, job) && job != 0) {
-        queuedJobs.remove(jobID);
-        job->markCancelled();
-        updateSequenceJobStatus(jobID, EngineJobStatus::Canceled);
-        
-        if (jobID.type == EventEngineJobType::Parse) {
-            archivedJobValid = completedParseJobs.addAndRemove(jobID, job, archivedJob);
-        }
-        else if (jobID.type == EventEngineJobType::Play) {
-            archivedJobValid = completedPlayJobs.addAndRemove(jobID, job, archivedJob);
-        }
-        else if (jobID.type == EventEngineJobType::Sequence) {
-            //should not reach here - sequence jobs handled separately
-        }
-        // archivedJobValid = completedJobs.addAndRemove(jobID, job, archivedJob);
-
-        //Message: Job complete
-        auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-        message->toCompleteList(job);
-        sendMessage(message);
-    }
-
-    if (archivedJobValid) {
-        archivedJob->markArchived();
-        //Message: Job archived
-        auto message2 = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-        message2->toArchive(archivedJob);
-        sendMessage(message2);
-    }
-
-    jobCondition.notify_all();
+    if (!queuedJobs.get(key, job) || !job) return;
+    const auto id = jobMetadata.find(key)->first;
+    if (auto local = std::dynamic_pointer_cast<LocalEventEngineJob>(job); local && local->attempt)
+        local->attempt->withdraw(id.type);
+    queuedJobs.remove(id);
+    completeJob(id, job, EngineJobStatus::Canceled, true);
 }
 
+namespace {
+void markTerminal(EventEngineJob& job, EngineJobStatus status)
+{
+    if (status == EngineJobStatus::Archived) job.markArchived();
+    else if (status == EngineJobStatus::Canceled) job.markCancelled();
+    else job.markComplete();
+}
+}
+
+void LocalEventEngineScheduler::completeJob(const EngineJobID& id, const std::shared_ptr<EventEngineJob>& job,
+                                            EngineJobStatus status, bool skipped)
+{
+    auto& history = id.type == EventEngineJobType::Parse ? completedParseJobs : completedPlayJobs;
+    std::shared_ptr<EventEngineJob> retired;
+    EngineJobID retiredID;
+    const bool evicted = history.addAndRemove(id, job, retired, &retiredID);
+    queueJobUpdate(id, EventEngineJobList::Completed, status);
+    // Signal even if the target prepared a successful ParseComplete before
+    // withdrawal. The only stop listener is the parent's condition wait.
+    if (id.type == EventEngineJobType::Parse && status == EngineJobStatus::Canceled) {
+        if (auto local = std::dynamic_pointer_cast<LocalEventEngineJob>(job); local && local->parentParseWait) {
+            local->parentParseWait->source.request_stop();
+        }
+    }
+    // Native jobs have lock-only setters and tickets expect immediate status.
+    // Custom overrides may call the scheduler, so run them in FIFO order at dispatch.
+    if (typeid(*job) == typeid(LocalEventEngineJob)) markTerminal(*job, status);
+    else pendingUpdates.back().terminalJob = job;
+    updateSequenceJobStatus(id, status, skipped);
+    if (evicted) {
+        queueJobUpdate(retiredID, EventEngineJobList::Archived, EngineJobStatus::Archived);
+        pendingUpdates.back().terminalJob = std::move(retired);
+        jobMetadata.erase(retiredID);
+    }
+    jobCondition.notify_all();
+}
 
 std::shared_ptr<Shot> LocalEventEngineScheduler::createShot(const ShotConfig& shotConfig, const std::shared_ptr<STI::Engine::RawEventGroup>& eventGroup)
 {
@@ -1171,86 +1374,71 @@ std::shared_ptr<Shot> LocalEventEngineScheduler::createShot(const ShotConfig& sh
     return shot;
 }
 
-// 1) Filter jobs that are part of the running sequence 
-// 2) If there are none, wait for 100 ms after any of the running sequence's jobs completes
-// 3) If there are still no jobs for the running sequence, but there are other jobs, yield priority
-
-void LocalEventEngineScheduler::jobComplete(const EngineJobID& jobID)
+void LocalEventEngineScheduler::jobComplete(const EngineJobID& key)
 {
-    std::unique_lock<std::mutex> jobLock(jobMutex);
-
-    std::shared_ptr<EventEngineJob> job;
-    std::shared_ptr<EventEngineJob> archivedJob;
-    
-    if (runningJobs.get(jobID, job) && job != 0) {
-        runningJobs.remove(jobID);
-        job->markComplete();
-        updateSequenceJobStatus(jobID, EngineJobStatus::Completed);
-        
-        bool valid = false;
-        if (jobID.type == EventEngineJobType::Parse) {
-            valid = completedParseJobs.addAndRemove(jobID, job, archivedJob);
-        }
-        else if (jobID.type == EventEngineJobType::Play) {
-            valid = completedPlayJobs.addAndRemove(jobID, job, archivedJob);
-        }
-        else if (jobID.type == EventEngineJobType::Sequence) {
-            //should not reach here - sequence jobs handled separately
-        }
-
-        //Message: Job complete
-        auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-        message->toCompleteList(job);
-        sendMessage(message);
-
-        if (valid) {
-            archivedJob->markArchived();
-            //Message: Job archived
-            auto message2 = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-            message2->toArchive(archivedJob);
-            sendMessage(message2);
-        }
-    }
-
-    jobCondition.notify_all();
+    finishJob(key, EngineJobStatus::Completed);
 }
 
-void LocalEventEngineScheduler::jobCanceled(const EngineJobID& jobID)
+void LocalEventEngineScheduler::jobCanceled(const EngineJobID& key)
 {
-    std::unique_lock<std::mutex> jobLock(jobMutex);
+    finishJob(key, EngineJobStatus::Canceled);
+}
 
+void LocalEventEngineScheduler::finishJob(const EngineJobID& key, EngineJobStatus status)
+{
+    // The worker has finished writing. No virtual getter runs under jobMutex.
     std::shared_ptr<EventEngineJob> job;
-    std::shared_ptr<EventEngineJob> archivedJob;
-    
-    if (runningJobs.get(jobID, job) && job != 0) {
-        runningJobs.remove(jobID);
-        job->markCancelled();
-        updateSequenceJobStatus(jobID, EngineJobStatus::Canceled);
-        
-        bool valid = false;
-        if (jobID.type == EventEngineJobType::Parse) {
-            valid = completedParseJobs.addAndRemove(jobID, job, archivedJob);
-        }
-        else if (jobID.type == EventEngineJobType::Play) {
-            valid = completedPlayJobs.addAndRemove(jobID, job, archivedJob);
-        }
-        else if (jobID.type == EventEngineJobType::Sequence) {
-            //should not reach here - sequence jobs handled separately
-        }
+    if (!runningJobs.get(key, job) || !job) return;
+    const auto& messages = job->getParsingMessages();
+    EngineParsingMessageCount parsing(messages);
+    EnginePlayingMessageCount playing(job->getPlayMessages());
 
-        auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-        message->toCompleteList(job);
-        sendMessage(message);
+    std::lock_guard lock(jobMutex);
+    if (!runningJobs.contains(key)) return;
+    auto& [id, metadata] = *jobMetadata.find(key);
+    metadata.parsing = parsing;
+    metadata.playing = playing;
+    runningJobs.remove(id);
+    if (id.type == EventEngineJobType::Parse && id.pid.shotType == ShotType::SequenceEntry) {
+        const auto& entry = id.pid.sequenceEntryID;
+        std::shared_ptr<SequenceJob> owner;
+        // Only the accepting scheduler has a SequenceJob. A participating
+        // scheduler must also honor withdrawal before retiring its worker.
+        const bool withdrawn = metadata.parseWithdrawn;
+        if (withdrawn) status = EngineJobStatus::Canceled;
+        if (getActiveSequenceJob(entry.seqID, owner)) {
+            if (owner->sequenceResult->canceled) status = EngineJobStatus::Canceled;
+            if (status == EngineJobStatus::Completed)
+                mergeAnalysis(owner->analysis, metadata.declarations, "timing " + entry.seqIndex.print());
+            metadata.declarations.clear();
 
-        if (valid) {
-            archivedJob->markArchived();
-            auto message2 = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-            message2->toArchive(archivedJob);
-            sendMessage(message2);
+            auto& row = owner->sequenceResult->outcomes.at(entry.seqIndex);
+            if (status == EngineJobStatus::Canceled && row.execution == SequenceExecution::Pending) {
+                // The first error wins even if cancellation arrived during diagnostic I/O.
+                // Withdrawing after Parsed can leave no error message at all.
+                for (const auto& message : messages) {
+                    if (message.getType() != ParsingMessageType::Error) continue;
+                    row.reason = message.getName();
+                    row.execution = SequenceExecution::ParseFailed;
+                    if (auto local = std::dynamic_pointer_cast<LocalEventEngineJob>(job); local && local->attempt) {
+                        // The shared attempt records withdrawal before stopping a worker.
+                        // A device can legitimately use the same name as an engine diagnostic.
+                        const auto first = local->attempt->decision();
+                        if (first.cause == LocalEventEngineJob::Attempt::Cause::Withdrawal)
+                            row.execution = SequenceExecution::Canceled;
+                        else if (!first.reason.empty())
+                            row.reason = first.reason;
+                    }
+                    break;
+                }
+                if (withdrawn && row.execution == SequenceExecution::Pending) {
+                    row.execution = SequenceExecution::Canceled;
+                    row.reason = "Parse withdrawn";
+                }
+            }
         }
     }
-
-    jobCondition.notify_all();
+    completeJob(id, job, status, false);
 }
 
 void LocalEventEngineScheduler::saveFailedSequenceParse(const std::shared_ptr<EventEngineJob>& job)
@@ -1270,11 +1458,14 @@ void LocalEventEngineScheduler::saveFailedSequenceParse(const std::shared_ptr<Ev
     auto localPersistenceManager = std::dynamic_pointer_cast<LocalPersistenceManager>(persistenceManager);
     if (localPersistenceManager == 0) return;
 
-    localPersistenceManager->saveSequenceParseResult(
-        jobID.pid,
-        parseResult,
-        job->getStatus(),
-        job->getJobOwner() == localDeviceID);
+    // A diagnostic write must never prevent the worker's terminal signal.
+    try {
+        localPersistenceManager->saveSequenceParseResult(
+            jobID.pid, parseResult, job->getStatus(), job->getJobOwner() == localDeviceID);
+    }
+    catch (...) {
+        localDevice->log() << "Could not persist failed parse " << jobID.pid.print() << "\n";
+    }
 }
 
 bool LocalEventEngineScheduler::getSequenceIDForJob(const EngineJobID& jobID, SequenceID& seqid) const
@@ -1324,44 +1515,28 @@ bool LocalEventEngineScheduler::getSequenceJobForQueuedJob(const EngineJobID& qu
     return queuedSequenceJobs.get(seqJobID, job) && job != 0;
 }
 
-void LocalEventEngineScheduler::markSequenceJobSubmitted(const EngineJobID& jobID)
+void LocalEventEngineScheduler::recordSequenceSave(const ShotID& id, const SequenceOutcome& outcome)
 {
-    SequenceID seqid;
-    if (!getSequenceIDForJob(jobID, seqid)) {
-        return;
-    }
-
-    std::shared_ptr<SequenceJob> job;
-    if (getActiveSequenceJob(seqid, job) && job != 0) {
-        job->markJobSubmitted();
-    }
+    std::lock_guard lock(jobMutex);
+    std::shared_ptr<SequenceJob> owner;
+    if (getActiveSequenceJob(id.parseID.sequenceEntryID.seqID, owner)) owner->recordSave(id, outcome);
 }
 
-void LocalEventEngineScheduler::updateSequenceJobStatus(const EngineJobID& jobID, const EngineJobStatus& status)
+void LocalEventEngineScheduler::updateSequenceJobStatus(const EngineJobID& id, EngineJobStatus status, bool skipped)
 {
     SequenceID seqid;
-    if (!getSequenceIDForJob(jobID, seqid)) {
-        return;
-    }
-
     std::shared_ptr<SequenceJob> job;
-    if (!getSequenceJob(seqid, job) || job == 0 || job->sequenceResult == 0) {
-        return;
+    if (!getSequenceIDForJob(id, seqid) || !getActiveSequenceJob(seqid, job)) return;
+    if (id.type == EventEngineJobType::Parse && status == EngineJobStatus::Canceled) {
+        // A parsed engine can outlive the canceled parse's history entry.
+        // Withdraw its queued play while the parse is still pending so the
+        // parse supplies the row's diagnostic and owns the final settlement.
+        const auto& shots = job->sequenceResult->shots;
+        auto play = shots.find(id.pid.sequenceEntryID.seqIndex);
+        if (play != shots.end()) _cancelJob(play->second);
     }
-
-    SequenceIndex index;
-    if (jobID.type == EventEngineJobType::Play) {
-        index = jobID.sid.parseID.sequenceEntryID.seqIndex;
-        job->sequenceResult->shots[index] = jobID.sid;
-    }
-    else if (jobID.type == EventEngineJobType::Parse && status == EngineJobStatus::Canceled) {
-        index = jobID.pid.sequenceEntryID.seqIndex;
-    }
-    else {
-        return;
-    }
-
-    job->sequenceResult->status[index] = status;
+    job->settle(id, status, skipped);
+    completeSequenceJob(job);
 }
 
 void LocalEventEngineScheduler::promoteSequenceJob(const std::shared_ptr<SequenceJob>& job)
@@ -1373,80 +1548,61 @@ void LocalEventEngineScheduler::promoteSequenceJob(const std::shared_ptr<Sequenc
 
     auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
     message->toRunningList(currentSequenceJob);
-    sendMessage(message);
+    pendingUpdates.push_back({std::move(message)});
 }
 
+// Called under jobMutex on submission, seal, cancellation and worker return.
+// A completed run must not depend on another job arriving or a free engine.
 void LocalEventEngineScheduler::completeSequenceJob(const std::shared_ptr<SequenceJob>& job)
 {
-    if (job == 0) return;
-
-    completedSequenceJobs.add(job->jobID, job);
-
+    // Freeze recipients at settlement. Later parses can add requests or invalidate a key
+    // before the scheduler drains the FIFO outside jobMutex.
+    if (auto events = job->takeProgress(); !events.empty()) {
+        auto& update = pendingUpdates.emplace_back();
+        update.progress = std::move(events);
+        update.recipients = job->analysis;
+        update.admission = job->admission;
+        jobCondition.notify_all();
+    }
+    if (!job->finalize()) return;
+    ++schedulingRevision;
+    if (currentSequenceJob == job) currentSequenceJob.reset();
+    queuedSequenceJobs.remove(job->jobID);
+    std::shared_ptr<SequenceJob> retired;
+    completedSequenceJobs.addAndRemove(job->jobID, job, retired);
+    auto local = std::dynamic_pointer_cast<LocalPersistenceManager>(persistenceManager);
+    // The live plan can have a user destructor that reads scheduler state.
+    auto live = local ? local->cacheFinalSequence(job->sequenceResult) : nullptr;
     auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
     message->toCompleteList(job);
-    sendMessage(message);
-}
-
-void LocalEventEngineScheduler::refreshQueuedSequenceJobs()
-{
-    std::set<EngineJobID> jobIDs;
-    queuedSequenceJobs.getKeys(jobIDs);
-
-    std::shared_ptr<SequenceJob> job;
-    for (const auto& jobID : jobIDs) {
-        if (queuedSequenceJobs.get(jobID, job) && job != 0 && job->isDone()) {
-            queuedSequenceJobs.remove(jobID);
-            completeSequenceJob(job);
-        }
-    }
+    // Keep the submission reference through final dispatch. Release it outside
+    // jobMutex even for an empty, canceled or unobserved sequence.
+    pendingUpdates.push_back({std::move(message), {}, std::move(retired), std::move(live),
+                              job->analysis.empty() ? nullptr : job, std::move(job->inputs)});
+    jobCondition.notify_all();
 }
 
 void LocalEventEngineScheduler::refreshSequenceJobs(const std::set<EngineJobID>& queuedJobIDs)
 {
-    bool done = false;
-    
-    if (currentSequenceJob == 0) {
-        done = true;
-    }
+    if (currentSequenceJob) return;
 
-    if (currentSequenceJob != 0 && currentSequenceJob->isDone()) {
-        currentSequenceJob->runningJobs.clear();
-
-        auto completedJob = currentSequenceJob;
-        currentSequenceJob = 0;
-        done = true;
-
-        completeSequenceJob(completedJob);
-    }
-
-    if (currentSequenceJob != 0 && !currentSequenceJob->hasSubmittedJobs()) {
-        auto idleJob = currentSequenceJob;
-        currentSequenceJob = 0;
-        queuedSequenceJobs.add(idleJob->jobID, idleJob);
-        done = true;
-
-        auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-        message->toQueuedList(idleJob);
-        sendMessage(message);
-    }
-
-    refreshQueuedSequenceJobs();
-
-    if (!done) return;
-
+    // Registration alone gives no priority. Compare eligible entries across
+    // types independently of the registry order and per-parse play priority.
+    const EngineJobID* oldest = nullptr;
     std::shared_ptr<SequenceJob> nextJob;
-
-    // Promote the sequence associated with the oldest queued sequence entry job.
-    // Merely adding a sequence does not make it current.
-    for (const auto& queuedJobID : queuedJobIDs) {
-        if (getSequenceJobForQueuedJob(queuedJobID, nextJob) && nextJob != 0) {
-            promoteSequenceJob(nextJob);
-            return;
+    for (const auto& entry : queuedJobIDs) {
+        if (oldest && !detail::earlierSequenceEntry(entry, *oldest)) continue;
+        std::shared_ptr<SequenceJob> candidate;
+        if (getSequenceJobForQueuedJob(entry, candidate)) {
+            oldest = &entry;
+            nextJob = candidate;
         }
     }
+    if (nextJob) promoteSequenceJob(nextJob);
 }
 
-void LocalEventEngineScheduler::assignPlayJobs(const std::set<EngineJobID>& queuedJobIDs, std::set<EngineID>& freeEngines)
+LocalEventEngineScheduler::Assignment LocalEventEngineScheduler::assignPlayJobs(
+    std::unique_lock<std::mutex>& jobLock, const std::set<EngineJobID>& queuedJobIDs, std::set<EngineID>& freeEngines)
 {
     EngineID engineID;
 
@@ -1477,7 +1633,7 @@ void LocalEventEngineScheduler::assignPlayJobs(const std::set<EngineJobID>& queu
             std::shared_ptr<EventEngineManager> completedParseManager;
             const bool hasCompletedParseEngine = completedParseJobs.get(parseJobID, completedParseJob)
                 && completedParseJob != nullptr
-                && engineManagers.get(completedParseJob->getEngineID(), completedParseManager)
+                && engineManagers.get(jobMetadata.at(parseJobID).engine, completedParseManager)
                 && completedParseManager != nullptr;
 
             if (hasCompletedParseEngine && completedParseManager->jobRunning()) {
@@ -1485,7 +1641,7 @@ void LocalEventEngineScheduler::assignPlayJobs(const std::set<EngineJobID>& queu
             }
 
             if (hasCompletedParseEngine && completedParseManager->isParsed(jobID.pid)) {
-                engineID = completedParseJob->getEngineID();
+                engineID = jobMetadata.at(parseJobID).engine;
             }
             else {
                 _cancelJob(jobID);  //no parsed engine and no parse capable of producing one
@@ -1493,33 +1649,18 @@ void LocalEventEngineScheduler::assignPlayJobs(const std::set<EngineJobID>& queu
             }
         }
     
-        if (assignJob(jobID, engineID)) {
-            //play job assigned to engineID
-            freeEngines.erase(engineID);
-
-            //if current sequence job is running, add job to sequence
-            if (currentSequenceJob != 0 && currentSequenceJob->isMemberOfSequence(jobID)) {
-                std::shared_ptr<EventEngineJob> job;
-                runningJobs.get(jobID, job);
-                currentSequenceJob->runningJobs.add(engineID, job);
-            }
-        }
+        if (assignJob(jobLock, jobID, engineID) == Assignment::Refresh) return Assignment::Refresh;
     }
+    return Assignment::NoChange;
 }
 
 int LocalEventEngineScheduler::getTargetPool(const EngineJobID& jobID)
 {
-    // This function determines the target engine pool based on the job ID.
-    std::shared_ptr<EventEngineJob> job;
-    std::shared_ptr<Shot> shot;
-    
-    if (queuedJobs.get(jobID, job) && job != 0 && job->getShot(shot) && shot != 0) {
-        return shot->getShotConfig().targetEnginePool;
-    }
-    return 1;   //common sync pool by default 
+    return jobMetadata.at(jobID).config.targetEnginePool;
 }
 
-void LocalEventEngineScheduler::assignParseJobs(const std::set<EngineJobID>& queuedJobIDs, std::set<EngineID>& freeEngines)
+LocalEventEngineScheduler::Assignment LocalEventEngineScheduler::assignParseJobs(
+    std::unique_lock<std::mutex>& jobLock, const std::set<EngineJobID>& queuedJobIDs, std::set<EngineID>& freeEngines)
 {
     EngineID engineID;
 
@@ -1535,23 +1676,14 @@ void LocalEventEngineScheduler::assignParseJobs(const std::set<EngineJobID>& que
             EngineID asyncEngineID(0);
             auto it = freeEngines.find(asyncEngineID);
             
-            if (it != freeEngines.end() && assignJob(jobID, *it)) {
-                freeEngines.erase(it);
-            }
-            continue; //async engine unavailable
+            if (it == freeEngines.end()) continue;
+            engineID = *it;
         }
+        else if (!findOldestParsedEngine(freeEngines, engineID)) continue;
 
-        if (findOldestParsedEngine(freeEngines, engineID) && assignJob(jobID, engineID)) {
-            freeEngines.erase(engineID);
-            
-            //if current sequence job is running, add job to sequence
-            if (currentSequenceJob != 0 && currentSequenceJob->isMemberOfSequence(jobID)) {
-                std::shared_ptr<EventEngineJob> job;
-                runningJobs.get(jobID, job);
-                currentSequenceJob->runningJobs.add(engineID, job);
-            }
-        }
+        if (assignJob(jobLock, jobID, engineID) == Assignment::Refresh) return Assignment::Refresh;
     }
+    return Assignment::NoChange;
 }
 
 void LocalEventEngineScheduler::assignJobs()
@@ -1565,16 +1697,21 @@ void LocalEventEngineScheduler::assignJobs()
     std::set<EngineJobID> filteredJobsIDs;
 
     std::shared_ptr<EventEngineManager> manager;
-    EngineID engineID;
 
-    if (currentSequenceJob != 0) {
-        currentSequenceJob->jobID;
-    }
-
-    int assignableJobCount;
-    int freeEngineCount;
-
-    while (running) {
+    while (running || !pendingUpdates.empty()) {
+        if (!pendingUpdates.empty()) {
+            {
+                auto update = std::move(pendingUpdates.front());
+                pendingUpdates.pop_front();
+                jobLock.unlock();
+                if (update.terminalJob) markTerminal(*update.terminalJob, update.message->jobStatus);
+                if (update.finalized || !update.progress.empty()) dispatchAnalysis(update);
+                if (update.inputs) update.inputs->sealCollections();
+                if (update.message) sendMessage(update.message);
+            } // release the message and any evicted jobs before relocking
+            jobLock.lock();
+            continue;
+        }
         engineManagers.getKeys(allEngines);
         queuedJobs.getKeys(queuedJobIDs);
         freeEngines.clear();
@@ -1586,11 +1723,9 @@ void LocalEventEngineScheduler::assignJobs()
             }
         }
 
-        // Intial counts before attempting assignment
-        freeEngineCount = freeEngines.size();
-        assignableJobCount = queuedJobs.size();
+        const auto assignableJobCount = queuedJobs.size();
 
-        if (freeEngineCount > 0 && assignableJobCount > 0) {
+        if (!freeEngines.empty() && assignableJobCount > 0) {
             std::set<EngineJobID>* assignableJobIDs = &queuedJobIDs;
 
             if (sequenceSchedulingMode.load() == SequenceSchedulingMode::Normal) {
@@ -1603,18 +1738,17 @@ void LocalEventEngineScheduler::assignJobs()
                     assignableJobIDs = &filteredJobsIDs;
                 }
             }
-            else {
-                refreshQueuedSequenceJobs();
-            }
 
-            assignPlayJobs(*assignableJobIDs, freeEngines);
-            assignParseJobs(*assignableJobIDs, freeEngines);
+            // Rebuild priorities and availability after assignment or a stale policy check.
+            if (assignPlayJobs(jobLock, *assignableJobIDs, freeEngines) == Assignment::Refresh ||
+                assignParseJobs(jobLock, *assignableJobIDs, freeEngines) == Assignment::Refresh) continue;
         }
 
-        if (queuedJobs.size() == 0 || freeEngines.size() == 0) {
-            jobCondition.wait(jobLock, [this] { return !running || queuedJobs.size() > 0; } );
+        if (!pendingUpdates.empty()) continue;
+        if (queuedJobs.size() == 0) {
+            jobCondition.wait(jobLock, [this] { return !running || !pendingUpdates.empty() || queuedJobs.size() > 0; } );
         }
-        else if (assignableJobCount == queuedJobs.size() && freeEngineCount == freeEngines.size()) {
+        else if (assignableJobCount == queuedJobs.size()) {
             //no assignments made, wait for job completion or new job
             //100 ms timeout to recheck
             jobCondition.wait_for(jobLock, std::chrono::milliseconds(100));
@@ -1626,49 +1760,32 @@ void LocalEventEngineScheduler::assignJobs()
 
 bool LocalEventEngineScheduler::isCanceledJob(const STI::Engine::ParseID& parseID)
 {
-    EngineJobID jobID;
-    jobID.type = EventEngineJobType::Parse;
-    jobID.pid = parseID;
-
-    std::shared_ptr<EventEngineJob> job;
-    bool success = false;
-
-    if (jobID.type == EventEngineJobType::Parse) {
-        success = completedParseJobs.get(jobID, job) && job != 0;
-    }
-    else if (jobID.type == EventEngineJobType::Play) {
-        success = completedPlayJobs.get(jobID, job) && job != 0;
-    }
-    else if (jobID.type == EventEngineJobType::Sequence) {
-        //should not reach here - sequence jobs handled separately
-    }
-
-    return (success && job->getStatus() == EngineJobStatus::Canceled);
+    auto it = jobMetadata.find(EngineJobID(parseID));
+    return it != jobMetadata.end() && it->second.status == EngineJobStatus::Canceled;
 }
 
-bool LocalEventEngineScheduler::satisfiesConflictPolicy(const std::shared_ptr<EventEngineJob>& runningJob, 
+bool LocalEventEngineScheduler::satisfiesConflictPolicy(const EngineConflictPolicy& policy, const std::shared_ptr<EventEngineJob>& runningJob,
                                                         const EventEngineJobType& newJobType,
                                                         const EngineID& engineID)
 {
     if (runningJob == 0) return true;
-    if (conflictPolicy == 0) return true;
 
     if (runningJob->getJobID().type == EventEngineJobType::Parse) {
         
         if (newJobType == EventEngineJobType::Parse) {
             //Parse vs Parse
-            return conflictPolicy->parseWhenParsing(runningJob->getEngineID(), engineID);
+            return policy.parseWhenParsing(runningJob->getEngineID(), engineID);
         }
         else if (newJobType == EventEngineJobType::Play) {
             //Parse vs Play
-            return conflictPolicy->playWhenParsing(runningJob->getEngineID(), engineID);
+            return policy.playWhenParsing(runningJob->getEngineID(), engineID);
         }
     }
     else if (runningJob->getJobID().type == EventEngineJobType::Play) {
         
         if (newJobType == EventEngineJobType::Parse) {
             //Play vs Parse
-            return conflictPolicy->parseWhenPlaying(runningJob->getEngineID(), engineID);
+            return policy.parseWhenPlaying(runningJob->getEngineID(), engineID);
         }
         else if (newJobType == EventEngineJobType::Play) {
             //Play vs Play (this should never happen as only one play job per engine is allowed)
@@ -1678,7 +1795,7 @@ bool LocalEventEngineScheduler::satisfiesConflictPolicy(const std::shared_ptr<Ev
     return true;
 }
 
-void LocalEventEngineScheduler::unloadEngines(const EventEngineJobType& type, const EngineID& engineID)
+void LocalEventEngineScheduler::unloadEngines(const EngineConflictPolicy& policy, const EventEngineJobType& type, const EngineID& engineID)
 {
     //unload other engines according to policy, based on job type running on engineID
 
@@ -1689,13 +1806,13 @@ void LocalEventEngineScheduler::unloadEngines(const EventEngineJobType& type, co
     for (auto& id : engineIDs) {
         if (id == engineID) continue;
         
-        if (type == EventEngineJobType::Parse && conflictPolicy->unloadAfterParsing(engineID, id)) {
+        if (type == EventEngineJobType::Parse && policy.unloadAfterParsing(engineID, id)) {
             // engineID is parsing, unload other engines as per policy
             if (engineManagers.get(id, manager) && manager != 0) {
                 manager->unloadEngine();
             }
         }
-        else if (type == EventEngineJobType::Play && conflictPolicy->unloadAfterPlaying(engineID, id)) {
+        else if (type == EventEngineJobType::Play && policy.unloadAfterPlaying(engineID, id)) {
             // engineID is playing, unload other engines as per policy
             if (engineManagers.get(id, manager) && manager != 0) {
                 manager->unloadEngine();
@@ -1704,22 +1821,30 @@ void LocalEventEngineScheduler::unloadEngines(const EventEngineJobType& type, co
     }
 }
 
-bool LocalEventEngineScheduler::assignJob(const EngineJobID& jobID, const EngineID& engineID)
+LocalEventEngineScheduler::Assignment LocalEventEngineScheduler::assignJob(
+    std::unique_lock<std::mutex>& jobLock, const EngineJobID& jobID, const EngineID& engineID)
 {
     std::shared_ptr<EventEngineManager> manager;
     std::shared_ptr<EventEngineJob> job;
 
-    bool freeEngineCheck = engineManagers.get(engineID, manager) && manager != 0 && !manager->jobRunning();
-    
-    if (!freeEngineCheck) return false;
+    if (!engineManagers.get(engineID, manager) || !manager || manager->jobRunning() ||
+        !queuedJobs.get(jobID, job) || !job) return Assignment::NoChange;
 
-    std::vector<std::shared_ptr<EventEngineJob>> runningJobList;
-    runningJobs.getValues(runningJobList);
-
-    for (auto& job : runningJobList) {
-      if (!satisfiesConflictPolicy(job, jobID.type, engineID)) {
-          return false;
-      }
+    // Device policies can query the scheduler. Pin the policy and running jobs
+    // while unlocked, then discard decisions spanning a change to either list.
+    std::vector<std::shared_ptr<EventEngineJob>> active;
+    runningJobs.getValues(active);
+    if (!active.empty()) {
+        auto policy = conflictPolicy;
+        const auto revision = schedulingRevision;
+        jobLock.unlock();
+        const bool allowed = std::all_of(active.begin(), active.end(), [&](const auto& other) {
+            return satisfiesConflictPolicy(*policy, other, jobID.type, engineID);
+        });
+        policy.reset(); // a replaced policy may also reenter on destruction
+        jobLock.lock();
+        if (!running || revision != schedulingRevision) return Assignment::Refresh;
+        if (!allowed) return Assignment::NoChange;
     }
 
     switch (jobID.type)
@@ -1727,39 +1852,34 @@ bool LocalEventEngineScheduler::assignJob(const EngineJobID& jobID, const Engine
     case EventEngineJobType::Parse:
         if (manager->isParsed(jobID.pid)) {
             //already parsed on this engine
-            return false;
+            return Assignment::NoChange;
         }
         break;
-    case EventEngineJobType::Play:        
+    case EventEngineJobType::Play:
         if (!manager->isParsed(jobID.pid)) {
             //not parsed on this engine
-            return false;
+            return Assignment::NoChange;
         }
         break;
     }
 
-    if (!queuedJobs.get(jobID, job)) return false;
-    if (job == nullptr) return false;
+    if (!manager->reserveJob(job)) return Assignment::NoChange;
 
-    if (manager->submitJob(job)) {
-        
-        queuedJobs.remove(jobID);
-        runningJobs.add(jobID, job);
+    queuedJobs.remove(jobID);
+    runningJobs.add(jobID, job);
+    jobMetadata.at(jobID).engine = engineID;
+    queueJobUpdate(jobID, EventEngineJobList::Running, EngineJobStatus::Running);
 
-        //Message: Job running
-        auto message = std::make_shared<STI::Device::EngineJobUpdateDeviceMessage>(localDeviceID);
-        message->toRunningList(job);
-        sendMessage(message);
-
-        //unload other engines according to policy
-        unloadEngines(jobID.type, engineID);
-       
-        return true;
-    }
-
-    return false;
+    // Only this thread assigns engines. Finish the transition before letting
+    // callbacks observe it, and finish unloading before the next assignment.
+    auto policy = conflictPolicy;
+    jobLock.unlock();
+    manager->startJob();
+    unloadEngines(*policy, jobID.type, engineID);
+    policy.reset();
+    jobLock.lock();
+    return Assignment::Refresh;
 }
-
 
 bool LocalEventEngineScheduler::findParsedEngine(const STI::Engine::ParseID& parseID, 
                                                  std::set<EngineID>& freeEngines, EngineID& engineID)
@@ -1834,31 +1954,11 @@ void LocalEventEngineScheduler::handleMessage(const std::shared_ptr<EngineSchedu
     }
 }
 
-bool LocalEventEngineScheduler::getManager(const EngineJobID& jobID, std::shared_ptr<EventEngineManager>& manager)
+bool LocalEventEngineScheduler::getManager(const EngineJobID& jobID, std::shared_ptr<EventEngineManager>& manager) const
 {
-    std::shared_ptr<EventEngineJob> job;
-
-    // if (runningJobs.get(jobID, job) && job != 0
-    //     && engineManagers.get(job->getEngineID(), manager) && manager != 0) {
-    //     return true;
-    // }
-
-    if (runningJobs.get(jobID, job) && job != 0) {
-        return getManager(job, manager);
-    }
-
-    return false;
+    std::lock_guard lock(jobMutex);
+    return runningJobs.contains(jobID) && engineManagers.get(jobMetadata.at(jobID).engine, manager) && manager;
 }
-
-bool LocalEventEngineScheduler::getManager(const std::shared_ptr<EventEngineJob>& job, std::shared_ptr<EventEngineManager>& manager)
-{
-    if (job != 0 && engineManagers.get(job->getEngineID(), manager) && manager != 0) {
-        return true;
-    }
-
-    return false;
-}
-
 
 bool LocalEventEngineScheduler::findJob(const ParseID& parseID, std::shared_ptr<EventEngineJob>& job) const
 {
@@ -1899,13 +1999,6 @@ bool LocalEventEngineScheduler::findJob(const ShotID& shotID, std::shared_ptr<Ev
     }
 
     return success && (job != 0);
-}
-
-bool LocalEventEngineScheduler::findJob(const SequenceID& seqID, std::shared_ptr<SequenceJob>& job) const
-{
-    std::unique_lock<std::mutex> jobLock(jobMutex);
-
-    return getSequenceJob(seqID, job);
 }
 
 bool LocalEventEngineScheduler::getParsedEngine(const ParseID& parseID, std::shared_ptr<LocalEventEngine>& engine) const
@@ -2012,22 +2105,8 @@ bool LocalEventEngineScheduler::getLastShotResult(const EngineID& engineID, std:
 
 bool LocalEventEngineScheduler::findRunningEngine(const ShotID& shotID, std::shared_ptr<LocalEventEngine>& engine) const
 {
-    std::shared_ptr<EventEngineJob> job;
     std::shared_ptr<EventEngineManager> manager;
-
-    EngineJobID jobID;
-    jobID.type = EventEngineJobType::Play;
-    jobID.sid = shotID;
-    jobID.pid = shotID.parseID;
-
-    if (runningJobs.get(jobID, job) && job !=0 
-        && engineManagers.get(job->getEngineID(), manager) && manager != 0) 
-    {       
-        manager->getEngine(engine);   
-        return engine != 0;
-    }
-
-    return false;
+    return getManager(EngineJobID(shotID), manager) && manager->getEngine(engine);
 }
 
 

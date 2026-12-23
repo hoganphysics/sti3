@@ -69,6 +69,18 @@ module TNetwork
 		void walk(inout TNodeWalker root, in TDeviceHubTrace trace);
 	};
 
+	enum THubLifetime { Persistent, Transient };
+	struct THubPolicy
+	{
+		THubLifetime lifetime;
+		string incarnationID;
+	};
+
+	interface TDeviceHubWithPolicy : TDeviceHub
+	{
+		readonly attribute THubPolicy registrationPolicy;
+	};
+
 	interface TDeviceCollection
 	{
 		boolean add(in TDeviceID deviceID, in TDevice device);
@@ -175,6 +187,8 @@ module TNetwork
 		TPlayJobStatus play(in TParseID parseID, in TEngineJobSourceID source);
 
 		TAddSequenceStatus addSequence(in TSequence sequenceData, in TEngineJobSourceID source);
+        TAddSequenceStatus addSequenceV4(in TSequence sequenceData, in TEngineJobSourceID source, in TSequenceDeclarations declarations);
+        TParseJobStatus parseSeqV4(in TShot shot, in TSequenceEntryID entry, in boolean indexed, in TSequenceDeclarations declarations);
 		
 		void closeSequence(in TSequenceID seqid);
     	void cancelSequence(in TSequenceID seqid);
@@ -192,7 +206,9 @@ module TNetwork
 		// Tree-routed post-processing dispatch: forward the per-branch request sublist
 		// (plus the dependency tree) toward each target along the ownership chain.
 		// Thin: each delivered requestPostProcessing only enqueues and returns.
-		void distributePostProcessing(in TPostProcessRequestSeq requests, in TEventEngineDependencyTree tree,
+        TPostProcessAdmissions distributePostProcessingV5(in TPostProcessRequestSeq requests,
+            in TEventEngineDependencyTree tree, in TShotID shotID, in TDeviceID jobOwnerID, in TAnalysisRoutes previews);
+		TPostProcessAdmissions distributePostProcessingV2(in TPostProcessRequestSeq requests, in TEventEngineDependencyTree tree,
 									  in TShotID shotID, in TDeviceID jobOwnerID);
 
 		void cancelAll();
@@ -297,7 +313,27 @@ module TNetwork
 
 	interface TPostProcessingManager
 	{
-		boolean requestPostProcessing(in string name, in TShotID shotID, in TDeviceID shotOwnerID, in TMixedValue options);
+        TAnalysisCursor analysisCursor();
+        TPostProcessAdmission admitShotV5(in string name, in TShotID sid, in TDeviceID owner,
+            in TMixedValue options, in TPostProcessIdentity identity, in TAnalysisRoute preview);
+        TAdmissionV3 admitCollectedV5(in string name, in TShotID sid, in TDeviceID owner,
+            in TMixedValue options, in TPostProcessIdentity identity, in TAnalysisValue typedOptions,
+            in boolean route, in boolean freshRoute, in TAnalysisRoute preview);
+        boolean replyV5(in TSequenceID seqid, in string requestId, in TDeviceID owner,
+            out TMixedValue results, out string error, out TDeviceID executor);
+		unsigned short sequenceVersion();
+		TAdmissionV3 admitV3(in string name, in TShotID sid, in TDeviceID owner,
+			in TMixedValue options, in TPostProcessIdentity identity, in TAnalysisValue typedOptions, in boolean route, in boolean freshRoute);
+		boolean settledV3(in TShotID sid, in string requestId, in TDeviceID owner, in boolean release);
+		void progressV3(in TProgressV3 update, in TAnalysisRequest request);
+		void finalV3(in TFinalV3 snapshot, in TDeviceID owner, in TAnalysisRequest request);
+		boolean replyV3(in TSequenceID seqid, in string requestId, in TDeviceID owner, out TMixedValue results, out string error);
+		string readEntryV3(in TShotID sid, out TShotResult shot);
+		string fetchCollectedV3(in TShotID sid, out TShotResult shot);
+		void sequenceTargetsV3(out TPostProcessingTargetInfoSeq targets);
+
+		TPostProcessAdmission admitV2(in string name, in TShotID shotID, in TDeviceID shotOwnerID,
+			in TMixedValue options, in TPostProcessIdentity identity);
 		void getTargets(out TPostProcessingTargetInfoSeq targets);
 
 		boolean ping();

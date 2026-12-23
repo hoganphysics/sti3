@@ -26,15 +26,44 @@ using STI::Network::NodeWalker;
 RemoteDeviceHub::RemoteDeviceHub(::STI::TNetwork::TDeviceHub_var deviceHub)
 : STI::TNetwork::TReferenceHolder<STI::TNetwork::TDeviceHub>(deviceHub)
 {
-	_getHubID();	// network call to get HubID once and save locally
+	// Probe before installing the proxy. A failed narrow is not proof of legacy.
+	using namespace STI::TNetwork;
+	try {
+		omniORB::setClientCallTimeout(deviceHub, 1500);
+		TDeviceHubID_var id = deviceHub->deviceHubID();
+		hubID = convert<TDeviceHubID, HubID>(id);
+		if (!deviceHub->_is_a(TDeviceHubWithPolicy::_PD_repoId)) {
+			registration = Policy::Legacy;
+			return;
+		}
+		TDeviceHubWithPolicy_var extended = TDeviceHubWithPolicy::_narrow(deviceHub);
+		if (CORBA::is_nil(extended)) return;
+		omniORB::setClientCallTimeout(extended, 1500);
+		THubPolicy_var result = extended->registrationPolicy();
+		incarnation = result->incarnationID.in();
+		if (!incarnation.empty()) {
+			registration = result->lifetime == Persistent ? Policy::Persistent : Policy::Transient;
+		}
+	}
+	catch (const CORBA::Exception&) {
+		// Preserve connectivity if only policy discovery failed. Retry on refresh.
+	}
+}
+
+bool RemoteDeviceHub::sameInstance(const RemoteDeviceHub& other) const
+{
+	auto ref = getTRef();
+	auto candidate = other.getTRef();
+	return !CORBA::is_nil(ref) && !CORBA::is_nil(candidate) &&
+		ref->_is_equivalent(candidate) && incarnation == other.incarnation &&
+		registration == other.registration;
 }
 
 
 bool RemoteDeviceHub::addHub(const HubID& id, const std::shared_ptr<DeviceHub>& hub)
 {
-	std::unique_lock<std::mutex> hubLock(hubMutex);
-
-	if (isDisabled()) return false;
+	auto ref = getTRef();
+	if (CORBA::is_nil(ref)) return false;
 
 	STI::TNetwork::TDeviceHub_var tDeviceHubRef;
 
@@ -47,7 +76,7 @@ bool RemoteDeviceHub::addHub(const HubID& id, const std::shared_ptr<DeviceHub>& 
 	bool success = false;
 
 	try {
-		success = getTRef()->addHub(convert<HubID, TDeviceHubID>(id), tDeviceHubRefvar);	//remote call
+		success = ref->addHub(convert<HubID, TDeviceHubID>(id), tDeviceHubRefvar);	//remote call
 	}
 	catch (CORBA::TRANSIENT&) {
 	}
@@ -64,14 +93,13 @@ bool RemoteDeviceHub::addHub(const HubID& id, const std::shared_ptr<DeviceHub>& 
 
 bool RemoteDeviceHub::removeHub(const HubID& id)
 {
-	std::unique_lock<std::mutex> hubLock(hubMutex);
-
-	if (isDisabled()) return false;
+	auto ref = getTRef();
+	if (CORBA::is_nil(ref)) return false;
 
 	bool success = false;
 
 	try {
-		success = getTRef()->removeHub(
+		success = ref->removeHub(
 			convert<STI::Network::HubID, STI::TNetwork::TDeviceHubID>(id)
 		);	//remote call
 	}
@@ -176,14 +204,15 @@ bool RemoteDeviceHub::distribute(const STI::Device::DeviceID& id,
 
 bool RemoteDeviceHub::distributeNodes(const HubID& targetHub)
 {
-	std::unique_lock<std::mutex> hubLock(hubMutex);
-
-	if (isDisabled()) return false;
+	// Both peers may request devices at once. Each request calls back into
+	// distribute(), which needs the other proxy's mutex.
+	auto ref = getTRef();
+	if (CORBA::is_nil(ref)) return false;
 
 	bool success = false;
 
 	try {
-		success = getTRef()->distributeNodes(
+		success = ref->distributeNodes(
 			convert<STI::Network::HubID, STI::TNetwork::TDeviceHubID>(targetHub)
 		);	//remote call
 	}
@@ -227,35 +256,6 @@ const HubID& RemoteDeviceHub::getID() const
 	return hubID;
 }
 
-void RemoteDeviceHub::_getHubID()
-{
-	std::unique_lock<std::mutex> hubLock(hubMutex);
-
-	if (isDisabled()) return;
-
-	using STI::TNetwork::TDeviceHubID_var;
-	
-	TDeviceHubID_var tHubID;
-
-	bool success = false;
-
-	try {
-		tHubID = getTRef()->deviceHubID();	//remote call
-		success = true;
-
-		if (success) {
-			hubID = convert<STI::TNetwork::TDeviceHubID, HubID>(tHubID);
-		}
-	}
-	catch (CORBA::TRANSIENT&) {
-	}
-	catch (CORBA::SystemException&) {
-	}
-	catch (CORBA::Exception&)
-	{
-	}
-}
-
 bool RemoteDeviceHub::hasNodeID(const STI::Device::DeviceID& id) const
 {
 	std::unique_lock<std::mutex> hubLock(hubMutex);
@@ -282,14 +282,13 @@ bool RemoteDeviceHub::hasNodeID(const STI::Device::DeviceID& id) const
 
 bool RemoteDeviceHub::ping() const
 {
-	std::unique_lock<std::mutex> hubLock(hubMutex);
-
-	if (isDisabled()) return false;
+	auto ref = getTRef();
+	if (CORBA::is_nil(ref)) return false;
 
 	bool isAlive = false;
 
 	try {
-		isAlive = getTRef()->ping();	//remote call
+		isAlive = ref->ping();	//remote call
 	}
 	catch (CORBA::TRANSIENT&) {
 	}
@@ -303,14 +302,13 @@ bool RemoteDeviceHub::ping() const
 
 bool RemoteDeviceHub::isConnectedTo(const HubID& id) const
 {
-	std::unique_lock<std::mutex> hubLock(hubMutex);
-
-	if (isDisabled()) return false;
+	auto ref = getTRef();
+	if (CORBA::is_nil(ref)) return false;
 
 	bool connected = false;
 
 	try {
-		connected = getTRef()->isConnectedTo(
+		connected = ref->isConnectedTo(
 			convert<STI::Network::HubID, STI::TNetwork::TDeviceHubID>(id)
 		);	//remote call
 	}

@@ -1,4 +1,4 @@
-#include "LocalEventEngineJob.h"
+#include "LocalJobAttempt.h"
 
 #include <sti/device/DeviceID.h>
 #include <sti/engine/EngineID.h>
@@ -32,13 +32,45 @@ using STI::Engine::EnginePlayingMessage;
 using STI::Engine::PlayingMessageType;
 
 
+void LocalEventEngineJob::Attempt::record(const std::string& reason, Cause cause)
+{
+    std::lock_guard lock(mutex);
+    if (first.cause == Cause::Pending) first = {cause, reason};
+}
+
+LocalEventEngineJob::Attempt::Decision LocalEventEngineJob::Attempt::decision() const
+{
+    std::lock_guard lock(mutex);
+    return first;
+}
+
+void LocalEventEngineJob::Attempt::recordTargetSaveFailure(const std::string& reason)
+{
+    std::lock_guard lock(mutex);
+    if (saveError.empty()) saveError = reason;
+}
+
+std::string LocalEventEngineJob::Attempt::targetSaveFailure() const
+{
+    std::lock_guard lock(mutex);
+    return saveError;
+}
+
+void LocalEventEngineJob::recordParseErrors(const std::vector<EngineParsingMessage>& messages)
+{
+    if (!attempt) return;
+    for (const auto& message : messages) {
+        if (message.getType() != ParsingMessageType::Error) continue;
+        attempt->record(message.getName());
+        break;
+    }
+}
+
 LocalEventEngineJob::LocalEventEngineJob(const ParseID& parseID, 
                                          const std::shared_ptr<Shot>& shot,
                                          const STI::Device::DeviceID& owner)
-: jobID(parseID), shot_(shot), jobOwner(owner)
+: LocalEventEngineJob(EngineJobID(parseID), shot, owner)
 {
-    std::unique_lock< std::mutex > writeLock(jobMutex);
-    status = EngineJobStatus::New;
 }
 
 
@@ -49,6 +81,8 @@ LocalEventEngineJob::LocalEventEngineJob(const EngineJobID& id,
 {
     std::unique_lock< std::mutex > writeLock(jobMutex);
     status = EngineJobStatus::New;
+    if (id.pid.shotType == STI::Engine::ShotType::SequenceEntry)
+        attempt = std::make_shared<Attempt>();
 }
                    
 
@@ -138,23 +172,32 @@ void LocalEventEngineJob::setMissingTargets(const std::set<STI::Device::DeviceID
 
 void LocalEventEngineJob::addMessages(const std::vector<EngineParsingMessage>& messages)
 {
+    recordParseErrors(messages);
     parsingMessages.insert(parsingMessages.end(), messages.begin(), messages.end());
 }
 
 EngineParsingMessage& LocalEventEngineJob::addMessage(const EngineParsingMessage& message)
 {
+    if (attempt && message.getType() == ParsingMessageType::Error)
+        attempt->record(message.getName());
     parsingMessages.push_back(message);
     return parsingMessages.back();
 }
 
 EngineParsingMessage& LocalEventEngineJob::addMessage(const ParsingMessageType& type, unsigned id, const std::string& name)
 {
-    parsingMessages.emplace_back(jobOwner, type, id, name);
-    return parsingMessages.back();
+    return addMessage(EngineParsingMessage(jobOwner, type, id, name));
 }
 
 void LocalEventEngineJob::addPlayMessages(const std::vector<EnginePlayingMessage>& messages)
 {
+    if (attempt) {
+        for (const auto& message : messages) {
+            if (message.getType() != PlayingMessageType::Error) continue;
+            attempt->record(message.getName());
+            break;
+        }
+    }
     playingMessages.insert(playingMessages.end(), messages.begin(), messages.end());
 }
 

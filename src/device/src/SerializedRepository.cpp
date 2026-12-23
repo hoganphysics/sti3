@@ -1,4 +1,5 @@
 #include "SerializedRepository.h"
+#include "PartnerShotContext.h"
 
 #include <sti/engine/FullShotResult.h>
 #include <sti/engine/Measurement.h>
@@ -11,6 +12,9 @@
 
 #include "LocalResultsCollector.h"
 
+#include <atomic>
+#include <optional>
+#include <sstream>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
@@ -157,6 +161,46 @@ void SerializedRepository::makePathIfNew(const std::string& pathName)
 }
 
 
+namespace {
+// Reserve a private sibling directory even for recursive saves of the same
+// timestamp. Only closed, successfully written files reach the archive.
+struct StagedXml {
+    std::filesystem::path directory;
+    std::filesystem::path file;
+
+    bool write(const std::filesystem::path& destination, const auto& result)
+    {
+        static std::atomic<unsigned long long> next{0};
+        std::error_code ec;
+        for (;;) {
+            auto candidate = destination.parent_path() / (".pending-" + std::to_string(next++));
+            if (std::filesystem::create_directory(candidate, ec)) {
+                directory = std::move(candidate);
+                break;
+            }
+            if (ec) return false;
+        }
+
+        file = directory / "archive.tmp";
+        std::ofstream stream(file);
+        if (!stream) return false;
+        {
+            cereal::XMLOutputArchive archive(stream);
+            archive(result);
+        }
+        stream.close();
+        return stream.good();
+    }
+
+    ~StagedXml()
+    {
+        std::error_code ec;
+        if (!file.empty()) std::filesystem::remove(file, ec);
+        if (!directory.empty()) std::filesystem::remove(directory, ec);
+    }
+};
+}
+
 bool SerializedRepository::saveShot(const STI::Engine::ShotID& sid, const std::shared_ptr<FullShotResult>& fullShotResult)
 {
     if (fullShotResult == 0) return false;
@@ -170,20 +214,40 @@ bool SerializedRepository::saveShot(const STI::Engine::ShotID& sid, const std::s
     serializeParsePath /= makeParseFilename(sid.parseID);
     serializeShotPath /= makeShotFilename(sid);
 
-    if (!std::filesystem::exists(serializeParsePath)) {
-        //only save ParseResult if not already saved
-
-        std::ofstream file( serializeParsePath.string() );
-        cereal::XMLOutputArchive archive( file );
-
-        archive( fullShotResult->parseResult );
+    std::error_code ec;
+    if (!std::filesystem::exists(serializeParsePath, ec)) {
+        StagedXml parse;
+        if (ec || !parse.write(serializeParsePath, fullShotResult->parseResult)) return false;
+        // Concurrent first saves can share a parse. Preserve the first one.
+        std::lock_guard lock(pathMutex);
+        if (!std::filesystem::exists(serializeParsePath, ec) && !ec)
+            std::filesystem::rename(parse.file, serializeParsePath, ec);
+        if (ec) return false;
     }
 
-    {
-        std::ofstream file( serializeShotPath.string() );
-        cereal::XMLOutputArchive archive( file );
+    // Image serialization may call a FileHolder that reads this repository.
+    const auto shot = fullShotResult->shotResult;
+    StagedXml staged;
+    if (!staged.write(serializeShotPath, shot)) return false;
 
-        archive( fullShotResult->shotResult );
+    std::string text;
+    const bool verified = sid.parseID.shotType == ShotType::SequenceEntry &&
+        shot && !shot->loadedFromXml && detail::partnerShotContext(*shot, &text);
+
+    auto& shots = archiveFor(sid);
+    std::lock_guard lock(shots.mutex);
+    std::filesystem::rename(staged.file, serializeShotPath, ec);
+    if (ec) return false;
+
+    // A failed replacement leaves the old pair intact. Every successful
+    // replacement invalidates the old proof, even on coarse timestamp filesystems.
+    shots.contexts.erase(sid.submissionTime);
+    if (verified) {
+        auto modified = std::filesystem::last_write_time(serializeShotPath, ec);
+        if (!ec) {
+            shots.contexts.emplace(sid.submissionTime, ShotArchive::Context{modified, std::move(text)});
+            if (shots.contexts.size() > 256) shots.contexts.erase(shots.contexts.begin());
+        }
     }
 
     return true;
@@ -273,31 +337,40 @@ bool SerializedRepository::getParseResult(const ParseID& id, std::shared_ptr<Par
 
 bool SerializedRepository::getShotResult(const ShotID& sid, std::shared_ptr<ShotResult>& shotResult)
 {
-    if (!findShotResult(sid)) return false;
-
-    auto paths = preparePaths(sid);
-
-    std::filesystem::path serializePath = paths.experimentPath;
-    serializePath /= makeShotFilename(sid);
+    auto paths = makePaths(sid.submissionTime);
+    auto path = std::filesystem::path(paths.experimentPath) / makeShotFilename(sid);
+    std::stringstream xml;
+    std::optional<std::string> expected;
     {
-        std::ifstream file( serializePath.string() );
-        if (!file.good() || file.peek() == std::ifstream::traits_type::eof()) {
-            // file exists but is empty
-            return false;
-        }
+        // Snapshot the bytes and their proof together. Close before allowing
+        // replacement on platforms that cannot rename an open file.
+        auto& shots = archiveFor(sid);
+        std::lock_guard lock(shots.mutex);
+        std::ifstream file(path);
+        if (!file || !(xml << file.rdbuf())) return false;
 
-        try {
-            cereal::XMLInputArchive archive( file );  
-        
-            auto loadedResult = std::make_shared<STI::Engine::ShotResult>();
-            archive(loadedResult);
-            shotResult = loadedResult;
+        auto saved = shots.contexts.find(sid.submissionTime);
+        if (saved != shots.contexts.end()) {
+            std::error_code ec;
+            auto modified = std::filesystem::last_write_time(path, ec);
+            if (!ec && modified == saved->second.modified) expected = saved->second.text;
         }
-        catch (const cereal::Exception &e) {
-            //failed to load - likely due to version mismatch or corruption
-            shotResult.reset();
-            return false;
+    }
+
+    // Both decoding and releasing the caller's previous result can reenter.
+    try {
+        cereal::XMLInputArchive archive(xml);
+        auto loaded = std::make_shared<ShotResult>();
+        archive(loaded);
+        if (loaded && expected) {
+            std::string text;
+            loaded->verifiedXmlContext = detail::partnerShotContext(*loaded, &text) && text == *expected;
         }
+        shotResult = std::move(loaded);
+    }
+    catch (const cereal::Exception&) {
+        shotResult.reset();
+        return false;
     }
 
     return true;

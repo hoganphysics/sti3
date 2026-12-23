@@ -28,6 +28,8 @@ public:
     TParseJobStatus* parseSeq(const ::STI::TNetwork::TShot& shot, const ::STI::TNetwork::TSequenceID& sequenceID);
     TPlayJobStatus* play(const ::STI::TNetwork::TParseID& parseID, const ::STI::TNetwork::TEngineJobSourceID& source);
     TAddSequenceStatus* addSequence(const ::STI::TNetwork::TSequence& tSequenceData, const ::STI::TNetwork::TEngineJobSourceID& source);
+    TAddSequenceStatus* addSequenceV4(const TSequence&, const TEngineJobSourceID&, const TSequenceDeclarations&) override;
+    TParseJobStatus* parseSeqV4(const TShot&, const TSequenceEntryID&, CORBA::Boolean, const TSequenceDeclarations&) override;
     void closeSequence(const ::STI::TNetwork::TSequenceID& seqid);
     void cancelSequence(const ::STI::TNetwork::TSequenceID& seqid);
 
@@ -39,7 +41,8 @@ public:
 
     ::CORBA::Boolean getJob(const ::STI::TNetwork::TEngineJobID& id, ::STI::TNetwork::TEventEngineJob_out job);
     void addJob(const ::STI::TNetwork::TEventEngineJob& newJob);
-    void distributePostProcessing(const ::STI::TNetwork::TPostProcessRequestSeq& requests, const ::STI::TNetwork::TEventEngineDependencyTree& tree,
+    TPostProcessAdmissions* distributePostProcessingV5(const TPostProcessRequestSeq& requests, const TEventEngineDependencyTree& tree, const TShotID& shotID, const TDeviceID& jobOwnerID, const TAnalysisRoutes& previews) override;
+    TPostProcessAdmissions* distributePostProcessingV2(const ::STI::TNetwork::TPostProcessRequestSeq& requests, const ::STI::TNetwork::TEventEngineDependencyTree& tree,
                                   const ::STI::TNetwork::TShotID& shotID, const ::STI::TNetwork::TDeviceID& jobOwnerID);
     void cancelJob(const ::STI::TNetwork::TEngineJobID& jobID);
     void cancelAll();

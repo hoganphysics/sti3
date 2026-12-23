@@ -793,7 +793,7 @@ when it finishes playing:
 
 .. code-block:: py
 
-    postProcess(target, options=None)
+    postProcess(target, options=None, *, key=None)
 
 ``target`` is a ``PostProcessTarget``.  ``options`` is an optional dictionary of
 named parameters passed to the analysis routine, such as a region of interest or
@@ -831,9 +831,24 @@ shot and group objects:
     mot = group("MOT")
     mot.postProcess(postTarget("Analysis", "MOT fit"), {"roi": [0, 0, 50, 50]})
 
-More than one request may target the same analysis device in a single shot, and
-the same target may be requested more than once; each request is queued and
-processed independently.
+Each call requests an independent analysis. The optional string ``key`` labels
+the call and is separate from the options dictionary. The callback still receives
+``(shotResult, options)``. An option named ``"key"`` passes through unchanged.
+
+.. code-block:: py
+
+    def shotmaker():
+        fit = postTarget("AnalysisDevice", "atom number")
+        postProcess(fit, {"roi": [0, 0, 50, 50]}, key="upper")
+        postProcess(fit, {"roi": [0, 50, 50, 50]}, key="lower")
+
+Repeated labels and identical options also produce independent requests.
+``shot.rootgroup().postProcessRequests()`` exposes each declaration's ``key``
+(empty for an omitted label) and ``options()``. Before resolution, ``ordinal``
+is ``None`` and ``requestId`` is empty. Resolved invocation IDs are available
+to C++ listeners on ``PostProcessingCompleteMessage``. The installed Python
+message receiver has no ``PostProcessingComplete`` listener. See
+``examples/python/postProcess/invocations.py`` for a local example.
 
 A request whose target device cannot be found on the network produces a
 non-fatal parse **warning** and is skipped; the shot still parses and plays
@@ -905,3 +920,548 @@ shot:
 
 ``request.options()`` returns the options dictionary supplied at the
 ``postProcess()`` call site.
+
+
+End-of-sequence analysis
+++++++++++++++++++++++++
+
+Register a separate target on a local device. A sequence can run this callback
+without requesting any per-shot analysis. For example, an image mean can be
+computed per shot while an independent final callback counts saved points.
+
+.. code-block:: py
+
+    def summary(sequence, options, rows):
+        assert rows is None
+        saved = sum(row.save == SequenceSave.Saved for row in sequence.outcomes.values())
+        return {options["label"]: saved}
+
+    device.addPostProcessingSequenceTarget("summary", summary).addOption("label")
+    print(device.getPostProcessingSequenceTargets())
+
+    target = postTarget("Analysis", "summary")
+    plan = makesequence("scan.py", [{"x": x} for x in (-1, 0, 1)])
+    plan.postProcessSequence(target, {"label": "saved"})
+
+Attach the request before submitting the plan to the local scheduler. This
+works even for an empty plan or when every parse fails. Alternatively, include
+the following in the timing file. A successful sequence entry parse registers
+it for the whole run. A standalone shot ignores it before resolving the target
+and runs ordinary ``postProcess`` requests as usual.
+
+.. code-block:: py
+
+    postProcessSequence(postTarget("Analysis", "summary"), {"label": "saved"})
+
+The two declarations together produce one invocation. A unique device
+name resolves against the owner and its collection. A concrete device ID can
+disambiguate names. Requests with different targets or options run separately.
+Options are dictionaries with string keys and values made of strings, booleans,
+signed 64-bit integers, finite floats, ``None``, lists and nested dictionaries.
+Dictionary order is immaterial. List order and value types matter.
+
+Use ``key="left"`` and ``key="right"`` for two otherwise identical calls.
+Identical declarations with the same key collapse. Incompatible reuse in
+the submitted plan raises ``ValueError``. If a later parse reveals a conflict,
+that key receives one failed completion with the entry index. Playback and
+other requests continue.
+
+To show progress, supply the optional keyword-only hook at registration.
+
+.. code-block:: py
+
+    from queue import Queue
+
+    updates = Queue()
+
+    def on_entry(event, options):
+        updates.put((event.seqid, event.requestId, event.finished, event.total))
+
+    device.addPostProcessingSequenceTarget("summary", summary, onEntry=on_entry)
+
+Each active request receives one ``onEntry(event, options)`` call per newly
+terminal entry in completion order, after the save attempt or a decision to
+skip saving. The return value is ignored. A ``SequenceProgress`` event carries
+``seqid``, ``requestId``, the full ``index`` (including repeat), ``shotID``
+or ``None``, ``entryStatus`` (``SequenceExecution``), and ``saveStatus``
+(``SequenceSave``). ``finished`` counts all terminal entries including failures,
+skips and cancellations. ``total`` is ``None`` while open and becomes the
+plan size after close. Closing alone does not replay events.
+
+Attached requests start at submission. Timing requests start on the first
+successful parse that declares them. If entry one fails to parse and entry
+two introduces the request, its first update can be 2/3. The final snapshot
+still includes all three entries. A conflicting key stops future updates for
+that request.
+
+The local device serializes progress on a separate worker. With the first
+image mean calculation blocked, progress can reach 3/3 while a collecting
+callback still waits. The final callback can also run before the last hook
+returns. Synchronize shared data and keep hooks short. A hook exception is
+reported to standard error with the sequence, request and index. Later hooks
+and final analysis continue. Python callbacks still share the interpreter
+lock. Device shutdown discards queued progress and waits for a running hook.
+
+Inside an ordinary shot callback, ``shot.sequenceEntry`` is a
+``SequenceEntryID`` with ``seqID`` and ``seqIndex``, or ``None`` for a
+standalone shot. Membership remains available after the sequence ends and
+does not indicate how many entries have finished. Run
+``examples/python/postProcess/sequence.py`` to see three simulated updates
+and one final summary.
+
+After a closed sequence settles, including save attempts, each callback gets
+its own snapshot of the finalized ``SequenceResult``. Use ``seqid``, ``canceled``,
+``sequence.sequenceTable``, ``outcomes`` and ``shots``. Join by ``SequenceIndex``
+including the repeat. Canceled and partial runs may lack shot IDs. A shot ID
+alone does not guarantee readable files. Use ``sequence.loadShot(index)`` inside
+the callback to load a saved shot on demand.
+
+The owner keeps the inputs available while callbacks are queued or running.
+Each callback releases its reader on return or exception. Stopping the queue
+releases pending readers and lets the running callback finish. If a retention
+limit prevents registration, the request receives a failed completion with
+the reason from ``inputError``. Acquisition continues. Use a manual reader
+only if you need to keep files beyond the callback.
+
+Final callbacks run serially on a separate worker and may overlap arbitrary
+per-shot callbacks. Synchronize shared state. Return a dictionary with string keys.
+Values can be ``None``, booleans, signed 32-bit integers (−2,147,483,648 through
+2,147,483,647), Python floats, strings or lists of these values. Lists may
+nest up to 64 levels. Tuples are published as lists. An out-of-range integer,
+a nested dictionary or another unsupported value fails that request with an
+error and an empty result dictionary. Other requests continue.
+
+Subscribe before submission on the analysis device.
+
+.. code-block:: py
+
+    device.getMessageReceiver().addListener(
+        DeviceMessageType.SequencePostProcessingComplete, device.getID(), "summary", handler)
+
+The message includes ``owner``, ``seqid``, ``targetDevice``, ``targetName``, ``key``,
+``requestId``, ``status`` and ``results`` or ``errorMessage``. Missing devices are
+reported on the owner. Delivery duplicates are suppressed while pending and
+for the latest 4,096 completed sequence requests per manager. There are no
+automatic retries.
+
+Run ``python examples/python/postProcess/sequence.py`` to simulate three points
+locally. The example prints a single dictionary with ``points`` equal to three.
+
+Watching a scan in JupyterLab
++++++++++++++++++++++++++++++
+
+Start with the simulations in ``examples/python/postProcess``. Run the
+following commands from the repository root with the matching STIPy build.
+
+.. code-block:: console
+
+    $ python examples/python/postProcess/sequence.py
+    $ python examples/python/postProcess/collection.py
+    $ python examples/python/postProcess/atomScan.py
+    $ python examples/python/postProcess/partners.py
+
+* ``sequence.py`` reports three entries, loads each shot lazily inside
+  one final callback and schedules zero per-shot callbacks.
+* ``collection.py`` computes image means for two regions per entry.
+  ``partners.py`` runs the same analysis on a second simulated device.
+* ``atomScan.py`` fits a known profile to simulated pixels in two regions.
+  The lower region's last fit waits until the display has observed 3/3.
+  One final callback joins the six results to scan coordinates using
+  ``sequence.sequence.sequenceTable[row.index]``, including the repeat.
+  The three rows contain x, upper count and lower count in that order.
+
+For the GUI, use an existing simulation with the output channel and
+targets registered as in ``atomScan.py``. Register ``fit_atoms`` and ``curve``
+directly for interactive use. The demonstration's gate belongs only to
+the command-line driver. Set the device identity in ``atomTiming.py`` to
+match the simulated Analysis device. Select that file as the main timing
+file in JupyterLab, open **Sequence Builder**, set a linear scan of
+``x`` from −1 to 1 with three points, then **Parse** and **Play**.
+The timing file declares the two shot requests and the collecting target
+on every entry. For direct submission the equivalent attachment is
+
+.. code-block:: py
+
+    plan = sti.makesequence("atomTiming.py", [{"x": x} for x in (-1, 0, 1)])
+    target_device = sti.RawEventTargetDevice(device.getID())
+    atoms = sti.postTarget(target_device, "atoms")
+    plan.postProcessSequence(sti.postTarget(target_device, "curve"), collect=atoms)
+    seqid = server.addSequence(plan)
+    server.run_shots(plan, seqid)
+
+Both targets use the same explicit device. For sequence analysis,
+``sti.postTarget("Analysis", "curve")`` also works when exactly one device
+among the owner and its collection has that name. Missing or ambiguous
+names stay unresolved. Use the full device ID for duplicate names and
+always address the shot target explicitly. A name-only shot request is
+skipped even if the collecting sequence target resolves.
+
+The identical timing and plan declarations merge. Attach before submission
+to include early failures in progress. A timing-only request starts at its
+first accepted parse. Run the timing file alone to request just the two
+shot analyses.
+
+Run ``examples/python/postProcess/partners.py`` to see the image mean on
+a separate analysis device. Both devices have the same target names.
+Subscribe before submitting work. For a relayed stream use the server ID
+in place of the local analysis device ID.
+
+.. code-block:: py
+
+    from queue import Queue
+
+    previews = Queue()
+    analysis.getMessageReceiver().addListener(
+        sti.DeviceMessageType.AnalysisPreview, analysis.getID(), "preview", previews.put)
+    incarnation, floor = owner.getAnalysisCursor()
+    # Submit the plan here, then process each notification.
+    event = previews.get(timeout=5)
+    if not event.diagnostic and event.incarnation == incarnation and event.order > floor:
+        kind = "shot" if event.shot is not None else "sequence"
+        print(event.targetDevice.getID(), event.targetDevice.getTargetServerID(),
+              kind, event.state.targetName, event.key, event.state.analysis)
+
+STIPy exposes ``targetDevice``, ``diagnostic``, ``incarnation`` and ``order``
+directly on the preview. Route by raw device name, address, module, target
+server and canonical ID together with kind and target name. Keep the
+full ``event.state.owner`` separately. A missing cursor, conflicting
+server or other diagnostic means the event cannot select a device view.
+Use the full shot or sequence ID with ``event.state.requestId`` for
+duplicate suppression. Keep both ROI keys even for out-of-order delivery.
+
+The IPython bridge sends version 1 ``AnalysisPreview`` records with order
+as decimal text and dictionaries as formatted text. On connect and comm
+replacement it samples owner cursors and accepts only newer admissions
+from those incarnations. Start a fresh scan after subscribing. Reconnect
+after an owner restarts or a new owner joins. Keep order floors separately
+from cached results or refresh the subscription before accepting a stream
+whose order history was evicted. There is no in-flight recovery.
+
+Open the executing device's **Analysis** tab. Use **Options** to inspect
+the target, then **Open preview** in column four for both **atoms** and
+**curve**. Repeat the action to focus the same main-area tab. The shot
+preview groups both ROI keys for the latest shot. The sequence preview
+keeps separate requests for the latest sequence from each owner. Each
+group shows the owner and server, job source and timestamp. Close and
+reopen a tab during playback to see the latest retained results.
+
+The extension receives live results even with the sidebar closed.
+Reconnecting clears previews. Run a fresh scan after connecting.
+The shared cache holds up to 128 groups, 1,024 rows and 8 MiB of
+accounted data. Under pressure it evicts whole groups, preferring
+closed previews. A row exceeding 256 KiB shows an omission notice.
+For the three-point scan, check the final points in order, with upper
+and lower counts of 100/60, 200/120 and 100/60.
+
+* **Acquisition** counts terminal entries, including failures. An open
+  scan shows ``?`` until its size is known. **Run** summarizes playback
+  and saves as completed, partial or canceled. The run outcome appears
+  even while analysis is pending behind another scan on the same device.
+* **Shot results** shows off for end-only analysis. Requested means the
+  collection has been declared. Waiting means the consumer still needs
+  results. Ready or partial appears when collection settles or its deadline
+  expires, even if the final callback is still queued. A failed admission
+  or canceled wait may leave it unavailable.
+* **Analysis** shows pending, running and finally success with a dictionary
+  or failed with the diagnostic. A successful callback may describe partial
+  data. Check row outcomes and each match status before using the values.
+  ``wait=None`` waits for settlement, zero freezes immediately and a positive
+  wait is seconds from finalization. Cancel a pending consumer separately
+  from playback. A late result cannot replace that consumer's final display.
+
+Analysis on a partner device
+++++++++++++++++++++++++++++
+
+Register the targets on the analysis device. Declare both directions before
+connecting the devices to their hubs. The sequence owner needs a direct route
+to the analysis device even if the last shot fails. The analysis device needs
+the reverse route to pull saved shots.
+
+.. code-block:: py
+
+    owner.addPartner(analysis.getID())
+    analysis.addPartner(owner.getID())
+    destination = RawEventTargetDevice(analysis.getID())
+    source = postTarget(destination, "mean")
+    summary = postTarget(destination, "summary")
+    plan.postProcessSequence(summary, collect=source, wait=2.0)
+
+Submit to the owner's scheduler. Request each image mean with
+``postProcess(source, options)`` in the timing function. For end-only
+analysis omit ``collect`` and use ``sequence.loadShot(index)`` inside the
+callback. The owner checks the saved files and the full ShotID before
+returning shot metadata. Both endpoints check the shot, parse and sequence
+timestamps and sources, including the entry index and repeat. Polls and
+releases must also match the owner and invocation ID. An unknown release
+does nothing. A missing partner, expired file or incomplete save
+raises ``ShotUnavailableError``. Read file-backed data before returning.
+
+Both endpoints need sequence protocol V3. An older manager can still accept
+ordinary V2 shot requests. Unsupported sequence targets, failed admissions and
+lost routes report errors. Subscribe on the owner for remote completions,
+including routing failures. The analysis device also publishes its local
+completion. Correlate these messages using the owner, sequence ID
+(including job source) and request ID. Different owners may use identical
+timestamps and request IDs. Use matching builds of V3 on both endpoints
+because the receipt, release and reply calls carry the owner explicitly.
+Collected callbacks can fetch a live shot over V3 before finalization.
+Lazy reads still require a saved entry in the owner's sequence record.
+
+For remote collection the owner coordinates waits and cancellation. The
+analysis device retains dictionaries locally. The owner polls for completion
+IDs independently of playback and sends the eligible IDs with the frozen
+snapshot. A result counts when the owner receives its ID. A callback that
+finishes just before the cutoff can therefore time out if its receipt arrives
+late. A zero wait includes only receipts already received at finalization.
+``wait=None`` has no deadline. A confirmed lost route settles the affected
+work. Cancel an outstanding wait on the owner if a partner stops responding.
+No callback is automatically retried.
+
+For the same owner, a repeated shot ID and invocation ID refer to the
+original target, key, options and ordinal. A retry for a different target
+produces no match there. A later retry for the correct target can still
+collect the original result. This applies to both V2 and V3 originals
+within the retry window. Active reservations retain their results independently.
+V3 preserves embedded NUL bytes in typed analysis strings, map keys,
+sequence request keys, final dictionary strings and keys, and scan
+override string values. Both live V3 fetches and lazy reads preserve
+measurement strings, including strings nested in vectors. Image metadata
+uses the same typed values as measurements. For example, a double gain
+keeps its full precision, and an empty region list stays distinct from
+an absent value or the literal string ``"()"``. This also applies inside
+nested metadata. Use matching V3 builds for images and streamed arrays.
+Older image encodings with text metadata or ambiguous pixel buffers
+and streams without an element type are unsupported.
+
+Use concrete values for measurements and metadata. The ``Number`` and
+``Any`` type selectors are not payloads. V3 rejects unsupported binary
+representations, including C++ ``signed char`` buffers that the legacy
+wire format would read as plain ``char``. Use ``unsigned char`` for raw
+bytes. Above the ORB transfer limit (2 MiB in the local configuration),
+V3 carries the element type separately from the byte stream for both
+pixels and numeric arrays. Multibyte streams require matching byte
+order and element widths. Incompatible or unknown types are unavailable.
+
+When the owner persists an array as a file, V3 returns its file ID.
+An image without cached pixels also retains its file reference. Read
+the bytes through the owner's file server using the image transfer
+helpers. A missing file or unavailable server can still fail at transfer
+time. File bytes alone do not specify a numeric type.
+
+What a partner can load
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Both a collected shot callback and a final callback using ``loadShot``
+read through the owner. While the owner retains the original inputs,
+V3 can return measurement groups, attributes, typed data and nested
+image metadata. Plain IDL text fields reject embedded NULs. These
+include measurement groups, both keys and values of shot attributes,
+device and job source names, scan variable names and groups, and
+status details. Length-delimited measurement strings can contain NULs.
+
+After release, an XML reload is more limited. The archive omits
+measurement groups, can shorten text and omits inline binary payloads.
+Both reads report unavailable measurement context before returning a
+shot unless the owner can verify all of the following.
+
+* Every original measurement group was empty. An empty group in the
+  reloaded record alone cannot establish this.
+* The original plain text was valid and matches the reload, including
+  attribute keys and values. Ordinary attributes such as ``roi=left``
+  can therefore survive reload.
+* Measurements contain no strings or inline binary values at any
+  depth. Numeric values, vectors of supported values, file references
+  and file-backed images with empty metadata can be read. Image
+  metadata keys are strings, including width and height keys.
+
+The owner's XML repository keeps this evidence in memory only. It
+records up to 4096 bytes of text per eligible save, counting repeated
+fields and one separator byte per field. Each of 16 buckets selected
+by the submission timestamp's nanosecond component keeps the 256
+latest eligible submission times. No pixels or shot objects are pinned
+by these records. A restart, eviction, changed file timestamp, missing
+record, oversized context or re-saving an XML reload prevents
+verification. This assumes the owner controls its archive files.
+Keep the inputs retained when analysis depends on these fields.
+
+The proxy rejects embedded NULs in partner shot names, request IDs,
+shot keys and legacy shot metadata strings before dispatch.
+
+Each analysis device applies its configured ``sequenceMaxRuns`` and
+``sequenceMaxBytes`` to partner collection. Zero disables that reservation
+budget. When a reservation cannot fit, the ordinary scheduler shot request
+still goes through admission once. The affected collection match reports
+a resource limit. An ambiguous admission failure never triggers a second
+submission.
+
+Partner dispatch and receipt polling run on separate workers per destination,
+created on demand and joined at shutdown. A slow peer can delay its own
+traffic. A failed poll settles that match as failed. The owner attempts
+idempotent release up to three times, including during shutdown. If all
+attempts fail, the owner logs the failure. A disconnect that loses an
+admission reply or prevents cleanup can retain capacity until the analysis
+manager stops. Transport calls must return for shutdown to finish.
+
+Run ``python examples/python/postProcess/partners.py`` to simulate the two
+roles on one local hub. It collects two image means per point. To distribute
+the roles, register each device on its own connected hub with the same
+partner declarations.
+
+Collecting local shot results
++++++++++++++++++++++++++++++
+
+Both request sites accept ``collect`` and ``wait``. Select one shot target on
+the same local analysis device as the final target. Collection never schedules
+shot work. Use a concrete device ID for the shot declaration. As in ordinary
+shot analysis, the parser warns and skips a name-only shot target.
+A different or unresolved collection device fails that sequence request
+and playback continues. Omitting ``collect`` passes ``rows=None`` without waiting.
+
+.. code-block:: py
+
+    target_device = RawEventTargetDevice(device.getID())
+    atoms = postTarget(target_device, "atoms")
+    curve = postTarget(target_device, "curve")
+
+    # Inside the timing function
+    postProcess(atoms, {"roi": "upper"}, key="upper")
+    postProcess(atoms, {"roi": "lower"}, key="lower")
+    postProcessSequence(curve, collect=atoms)
+
+    # Or on the plan before submission
+    plan.postProcessSequence(curve, collect=atoms, wait=None)
+
+    def curve_callback(sequence, options, rows):
+        return {"counts": [[m.result["N"] for m in row.matches if m.status == "ok"]
+                           for row in rows]}
+
+Matching declarations merge across both sites. Collection source and wait
+participate in request equality. Even a declaration in the last accepted
+parse can collect earlier results. Three entries with the two calls above
+give six shot invocations and one final callback with three pairs.
+
+* Each row has a full ``index`` in repeat/index order, optional ``shotID``,
+  ``outcome`` (``execution``, ``save``, ``reason``, ``saveReason``) and
+  ``matches``. For empty matches, ``row.reason`` is ``"missing"`` for a
+  completed entry or ``"skipped"`` otherwise.
+* Each match has ``requestId`` scoped to its shot, optional ``key``, frozen
+  ``options``, ``status``, ``result`` and ``error``. Declaration order survives
+  out-of-order replies. Duplicate keys and identical unkeyed calls remain
+  distinct. Standard Python option types including nested lists and dictionaries
+  are preserved. Local Python shot callbacks receive a fresh dictionary from
+  the same snapshot, including empty containers, even for standalone shots.
+  A legacy field such as a tuple uses its usual conversion
+  (a list for a tuple) without changing neighboring fields.
+  A successful match has status ``"ok"`` and a dictionary.
+  A rejection or callback error gives ``"failed"`` and an explanation.
+  Outstanding work at the cutoff gives ``"timeout"``. Both have ``result=None``.
+  One failure leaves successful siblings usable.
+
+``wait=None`` waits for all matching invocations to settle. Zero takes a
+snapshot at finalization. A positive finite value sets the cutoff in seconds
+from finalization, including time spent queued. Each consumer sees one snapshot.
+Consumers with the same cutoff see the same matches and options even when a
+partner resolves a duplicate while a callback is queued. Local binary results
+are copied at completion, so a later callback can reuse its buffer.
+A late result still serves longer waits. Neither this timeout nor canceling a
+wait stops a running callback. The shot execution watchdog is independent.
+Pending waits occupy neither the shot worker nor the final worker.
+
+On the manager coordinating the wait, ``device.pendingCollections()`` lists consumers
+with ``seqid``, ``requestId`` and outstanding match count ``pending``.
+``device.cancelCollection(seqid, requestId)`` returns true if it canceled a
+pending wait, publishes a failed sequence completion and skips that callback.
+A ready or running callback cannot be canceled this way. Canceling playback
+itself still finalizes known requests with the available entries.
+
+The owner reserves collection data against the local sequence byte and run
+limits. Excess options fail collection and excess results fail the affected
+match. Use local values in options and results. Mutable images and external
+binary streams cannot be frozen. Read images via the saved shot instead.
+At seal only registered consumers keep their matching data. While
+queued or running, shot IDs paired with invocation IDs are protected against
+duplicate delivery. A retry keeps the original target, key and frozen options,
+even when routed through a local partner. Nested tuples in shot options
+appear as lists. The callback and collected match use the same admission
+snapshot, including local binary options. Each manager remembers the latest
+4,096 completed requests. For a local partner, this window starts when the
+analysis settles. A timed-out callback remains protected until it returns.
+An explicit retry after eviction can run again. It cannot replace
+an outcome already retained for collection. No automatic retries occur.
+
+Run ``python examples/python/postProcess/collection.py`` for a simulated
+three-point scan computing image means in two regions.
+
+Reading a local sequence on demand
+++++++++++++++++++++++++++++++++++
+
+Use the full ``SequenceIndex(index, repeat)`` from the final scan table.
+A repeated point has its own shot. The table contains scan overrides, and
+``shots`` records assigned IDs. Either may exist even when a save failed.
+``loadShot`` asks the owner's persistence manager for one ``ShotResult``.
+It raises ``stipy.ShotUnavailableError`` with the index, repeat and reason
+for an unknown row, missing ID, incomplete save, missing or expired file,
+or unreachable owner. Reading never changes the recorded outcome.
+
+For a manual reader, register while the sequence is still live. Fetch the
+final snapshot after playback and saves have settled. Keep the reader open
+while consuming files, including any image data needed for an image mean.
+
+.. code-block:: py
+
+    manager = device.getPersistenceManager()
+    live = manager.getSequenceResult(run.seqid)
+    with live.retainInputs():
+        # Submit the points and wait for sequence completion here.
+        result = manager.getSequenceResult(run.seqid)
+        if result.inputError:
+            raise RuntimeError(result.inputError)
+        for index in sorted(result.sequence.sequenceTable):
+            try:
+                shot = result.loadShot(index)
+            except stipy.ShotUnavailableError as error:
+                print(error)
+                continue
+            print(index, shot.sid, shot.getMeasurements())
+
+See ``examples/python/postProcess/loadSequenceShots.py`` for a complete
+seven-point simulation. In C++, keep each non-null handle returned by
+``retainInputs()`` in scope until finished. Release it with ``reset()``.
+Python readers support ``close()`` and context manager cleanup on exceptions.
+A late registration after release fails. Previously saved durable data may
+still load. Remote access and replay after restart are outside this contract.
+
+The local scheduler reserves inputs from submission through final dispatch
+so a late consumer can read early shots. It releases that reservation even
+on cancellation or when no reader registers. The last reader releases the
+pins. Files still in the ordinary five-shot transient cache follow its
+normal eviction policy. Holding a snapshot or shot object alone does not
+reserve files. There is no time limit on an active reader.
+
+The owner keeps admitted plans available for late registration until
+finalization. While a reader is active, the final index stays available through
+``getSequenceResult`` even after five newer runs. The original submission
+view can also call ``loadShot`` after finalization. Each load provides separate
+measurement metadata. Files are shared and should be treated as read-only.
+A missing file or a change in its saved length raises ``ShotUnavailableError``
+without changing the recorded save outcome. Length checks cannot detect
+same-size corruption. Saved file lengths stay with local snapshots after
+release so later loads can still check cached files. Repositories sharing a
+base use separate temporary directories and clean up independently.
+After owner shutdown, existing readers keep local
+transient files alive for already loaded shots, but new loads fail.
+
+Set ``sequenceMaxRuns`` (default 32) and ``sequenceMaxBytes`` (default
+1073741824, one GiB) in the device's ``PersistenceManager`` configuration
+before startup. The byte budget charges the shot object, measurement values,
+inline payloads, distinct backing file sizes per shot and the collection
+slots with their option and result payloads. This estimates
+retained inputs. It excludes allocator overhead, auxiliary metadata, normal
+repository storage and memory allocated by analysis code. Allow headroom
+for these and for overlapping scans. Image pixels stay in their saved files.
+
+``manager.sequenceRetentionUsage()`` reports ``pendingRuns``, ``retainedBytes``,
+``maxRuns``, ``maxBytes`` and cumulative ``rejectedRuns``. When inputs exceed a limit,
+``inputError`` identifies the rejection, new reader registration fails and
+the scan continues saving. A reader registered before byte exhaustion should
+check the final error before analysis. Existing runs keep their reservations.

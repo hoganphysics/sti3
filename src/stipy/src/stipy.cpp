@@ -138,7 +138,8 @@ std::shared_ptr<STIPyServer> STI::Python::connect(const std::string& localhost, 
                                      const STI::Network::HubID& serverHubID, const std::string& nameServerAddress, 
                                      const STI::Utils::Configuration& config)
 {
-    auto hub = std::make_shared<STI::Network::NetworkDeviceHub>(nameServerAddress, config);
+    auto hub = std::make_shared<STI::Network::NetworkDeviceHub>(
+        nameServerAddress, config, STI::Network::HubLifetime::Transient);
     hub->getPersistenceOptions().bindToRootContext = false;
     hub->getPersistenceOptions().bindToTargetContexts = false;
 
@@ -260,12 +261,12 @@ void STI::Python::set_trigger(const STI::Device::DeviceID& deviceID, const Stack
     }
 }
 
-void STI::Python::postProcess(const STI::Engine::PostProcessTarget& target, const pybind11::object& options, const StackTrace& stackTrace)
+void STI::Python::postProcess(const STI::Engine::PostProcessTarget& target, const pybind11::object& options, const StackTrace& stackTrace, const std::string& key)
 {
     auto stipy = STIPyGlobal::getInstance();
 
     if (stipy != 0) {
-        stipy->postProcess(target, options, stackTrace);
+        stipy->postProcess(target, options, stackTrace, key);
     }
 }
 

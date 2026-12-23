@@ -14,6 +14,7 @@
 #include <sti/engine/EventEngineScheduler.h>
 #include <sti/engine/ParseID.h>
 #include <sti/engine/ShotID.h>
+#include <sti/engine/SequenceResult.h>
 
 #include <sti/utils/SynchronizedMap.h>
 
@@ -66,7 +67,20 @@ class Configuration;
 namespace Engine
 {
 
-class EngineJobID;
+namespace detail
+{
+inline bool earlierSequenceEntry(const EngineJobID& lhs, const EngineJobID& rhs)
+{
+    const auto submitted = [](const EngineJobID& entry) {
+        return entry.type == EventEngineJobType::Play
+            ? entry.sid.submissionTime : entry.pid.parseTimestamp;
+    };
+    const auto a = submitted(lhs);
+    const auto b = submitted(rhs);
+    return a == b ? lhs < rhs : a < b;
+}
+}
+
 class LocalEventEngineDependencyParser;
 class EventEngineFactory;
 class EventEngineJob;
@@ -79,6 +93,8 @@ class Shot;
 class ShotResult;
 class LocalEventEngineJob;
 class SequenceJob;
+class SequenceInputs;
+struct SequenceOutcome;
 class EngineConflictPolicy;
 
 enum class SequenceSchedulingMode { Normal, Interleaved };
@@ -117,13 +133,16 @@ public:
     bool getDependencyParser(std::shared_ptr<EventEngineDependencyParser>& dependencyParser);
 
     bool getJob(const EngineJobID& id, std::shared_ptr<EventEngineJob>& job) const;
+    void waitForSettlement(const EngineJobID& id) const;
     void addJob(const std::shared_ptr<EventEngineJob>& newJob);
 
-    void distributePostProcessing(const std::vector<PostProcessRequest>& requests,
+    bool needsLocalSnapshot(const std::vector<PostProcessRequest>& requests) const;
+    std::vector<STI::Engine::PostProcessAdmission> distributePostProcessing(const std::vector<PostProcessRequest>& requests,
                                   const std::shared_ptr<EventEngineDependencyTree>& tree,
                                   const ShotID& shotID, const STI::Device::DeviceID& jobOwnerID) override;
 
     void cancelJob(const EngineJobID& jobID);
+    void recordSequenceSave(const ShotID& id, const SequenceOutcome& outcome);
     void jobCanceled(const EngineJobID& jobID);
     void jobComplete(const EngineJobID& jobID);
     void saveFailedSequenceParse(const std::shared_ptr<EventEngineJob>& job);
@@ -182,15 +201,54 @@ private:
 
     void addSequenceJob(const std::shared_ptr<SequenceJob>& job);
     void refreshSequenceJobs(const std::set<EngineJobID>& queuedJobIDs);
-    void refreshQueuedSequenceJobs();
+    struct ShotMetadata {
+        ShotConfig config;
+        std::set<ParsedVar> overrides;
+        bool parseWithdrawn = false;
+        STI::Device::DeviceID owner;
+        EngineID engine;
+        EngineJobStatus status = EngineJobStatus::New;
+        EngineParsingMessageCount parsing;
+        EnginePlayingMessageCount playing;
+        std::vector<SequenceAnalysis> declarations;
+        AnalysisCursor admission;
+    };
+    static ShotMetadata readMetadata(const std::shared_ptr<Shot>& shot);
+    void enqueueJob(const EngineJobID& id, const std::shared_ptr<EventEngineJob>& job, ShotMetadata metadata);
+    void completeJob(const EngineJobID& id, const std::shared_ptr<EventEngineJob>& job,
+                     EngineJobStatus status, bool skipped);
+    void queueJobUpdate(const EngineJobID& id, EventEngineJobList list, EngineJobStatus status);
+    std::map<EngineJobID, ShotMetadata> jobMetadata;
+    ParseJobStatus submitEntry(const std::shared_ptr<Shot>& shot, SequenceEntryID entry, bool append);
+    // Capture transitions under jobMutex. Only assignJobs drains this FIFO,
+    // with the lock released for synchronous dispatcher callbacks.
+    struct PendingUpdate {
+        std::shared_ptr<STI::Device::EngineJobUpdateDeviceMessage> message;
+        // An eviction may release the last reference to a user-defined shot.
+        std::shared_ptr<EventEngineJob> terminalJob;
+        std::shared_ptr<SequenceJob> retiredSequence;
+        std::shared_ptr<SequenceResult> retiredLiveResult;
+        std::shared_ptr<SequenceJob> finalized;
+        std::shared_ptr<SequenceInputs> inputs;
+        std::vector<SequenceProgress> progress;
+        std::vector<SequenceInvocation> recipients;
+        AnalysisCursor admission;
+    };
+    std::list<PendingUpdate> pendingUpdates;
     bool getSequenceIDForJob(const EngineJobID& jobID, SequenceID& seqid) const;
     bool getActiveSequenceJob(const SequenceID& seqid, std::shared_ptr<SequenceJob>& job) const;
     bool getSequenceJob(const SequenceID& seqid, std::shared_ptr<SequenceJob>& job) const;
     bool getSequenceJobForQueuedJob(const EngineJobID& queuedJobID, std::shared_ptr<SequenceJob>& job) const;
-    void markSequenceJobSubmitted(const EngineJobID& jobID);
     void promoteSequenceJob(const std::shared_ptr<SequenceJob>& job);
+    // Final notifications may drain during teardown. Do not dereference
+    // the non-owning device pointer from the pending update queue.
+    std::once_flag analysisInitialized;
+    std::weak_ptr<STI::Device::PostProcessingManager> analysisOrigin;
+    std::weak_ptr<STI::Device::DeviceCollection> analysisDevices;
+    void resolveAnalysis(std::vector<SequenceAnalysis>& requests) const;
+    void dispatchAnalysis(const PendingUpdate& update);
     void completeSequenceJob(const std::shared_ptr<SequenceJob>& job);
-    void updateSequenceJobStatus(const EngineJobID& jobID, const EngineJobStatus& status);
+    void updateSequenceJobStatus(const EngineJobID& jobID, EngineJobStatus status, bool skipped = false);
 
 
     // void play(const ShotID& shotID, const std::shared_ptr<Shot>& shot);
@@ -200,19 +258,20 @@ private:
     void findPostProcessTargets(const std::shared_ptr<STI::Engine::RawEventGroup>& eventGroup, std::set<STI::Device::DeviceID>& ppTargets);
     void transferTimingFiles(StackTraceData& stackTraceData, STI::Utils::FileServer& remoteFileSever, STI::Utils::VirtualFileServer& targetFileServer);
    
+    enum class Assignment { NoChange, Refresh };
     void assignJobs();
-    void assignPlayJobs(const std::set<EngineJobID>& queuedJobIDs, std::set<EngineID>& freeEngines);
-    void assignParseJobs(const std::set<EngineJobID>& queuedJobIDs, std::set<EngineID>& freeEngines);
+    Assignment assignPlayJobs(std::unique_lock<std::mutex>& jobLock, const std::set<EngineJobID>& queuedJobIDs, std::set<EngineID>& freeEngines);
+    Assignment assignParseJobs(std::unique_lock<std::mutex>& jobLock, const std::set<EngineJobID>& queuedJobIDs, std::set<EngineID>& freeEngines);
 
-    bool assignJob(const EngineJobID& jobID, const EngineID& engineID);
+    Assignment assignJob(std::unique_lock<std::mutex>& jobLock, const EngineJobID& jobID, const EngineID& engineID);
+    void finishJob(const EngineJobID& key, EngineJobStatus status);
     void _cancelJob(const EngineJobID& jobID);
     bool isCanceledJob(const STI::Engine::ParseID& parseID);
-    bool satisfiesConflictPolicy(const std::shared_ptr<EventEngineJob>& runningJob, const EventEngineJobType& newJobType, const EngineID& engineID);
-    void unloadEngines(const EventEngineJobType& type, const EngineID& engineID);
+    bool satisfiesConflictPolicy(const EngineConflictPolicy& policy, const std::shared_ptr<EventEngineJob>& runningJob, const EventEngineJobType& newJobType, const EngineID& engineID);
+    void unloadEngines(const EngineConflictPolicy& policy, const EventEngineJobType& type, const EngineID& engineID);
 
     bool findJob(const ParseID& parseID, std::shared_ptr<EventEngineJob>& job) const;
     bool findJob(const ShotID& shotID, std::shared_ptr<EventEngineJob>& job) const;
-    bool findJob(const SequenceID& seqID, std::shared_ptr<SequenceJob>& job) const;
 
     bool findOldestParsedEngine(std::set<EngineID>& freeEngines, EngineID& engineID);
     bool findParsedEngine(const STI::Engine::ParseID& parseID, std::set<EngineID>& freeEngines, EngineID& engineID);
@@ -221,8 +280,8 @@ private:
     
     int getTargetPool(const EngineJobID& jobID);
     bool getParsedEngine(const ParseID& parseID, std::shared_ptr<LocalEventEngine>& engine) const;
-    bool getManager(const EngineJobID& jobID, std::shared_ptr<EventEngineManager>& manager);
-    bool getManager(const std::shared_ptr<EventEngineJob>& job, std::shared_ptr<EventEngineManager>& manager);
+    bool getManager(const EngineJobID& jobID, std::shared_ptr<EventEngineManager>& manager) const;
+
 
     void handleMessage(const std::shared_ptr<STI::Device::EngineSchedulerMessage>& mess);
 
@@ -256,6 +315,7 @@ private:
     std::thread schedulerThread;
 
     mutable std::mutex jobMutex;
+    size_t schedulingRevision = 0;
     mutable std::condition_variable jobCondition;
 
     mutable std::mutex parseResultMutex;

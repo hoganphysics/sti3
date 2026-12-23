@@ -57,23 +57,32 @@ NetworkDeviceHub::NetworkDeviceHub(const std::string& nameServiceAddress)
 }
 
 NetworkDeviceHub::NetworkDeviceHub(const std::string& nameServiceAddress, const STI::Utils::Configuration& config)
+: NetworkDeviceHub(nameServiceAddress, config, HubLifetime::Persistent)
+{
+}
+
+NetworkDeviceHub::NetworkDeviceHub(const std::string& nameServiceAddress, const STI::Utils::Configuration& config, HubLifetime lifetime)
 : NetworkDeviceHub(
 	STI::Utils::Configuration().append(config)
-		.set("NetworkHub", "NameService", nameServiceAddress)
-		)
+		.set("NetworkHub", "NameService", nameServiceAddress), lifetime)
 {
 }
 
 NetworkDeviceHub::NetworkDeviceHub(const STI::Utils::Configuration& config)
+: NetworkDeviceHub(config, HubLifetime::Persistent)
+{
+}
+
+NetworkDeviceHub::NetworkDeviceHub(const STI::Utils::Configuration& config, HubLifetime lifetime)
 : NetworkDeviceHub(
 	HubID(
 		config.get<std::string>("NetworkHub", "HubName", NetworkDeviceHub::nextHubName()),
 		config.get<std::string>("NetworkHub", "HubAddress", "localhost"),
 		config.get<unsigned short>("NetworkHub", "HubModule", 0)
 		),
-	config)
+	config, lifetime)
 {
-	_usingDefaultHubID = !(
+	_usingDefaultHubID = lifetime == HubLifetime::Transient || !(
 			config.includes("NetworkHub", "HubName") 
 			&& config.includes("NetworkHub", "HubAddress") 
 			&& config.includes("NetworkHub", "HubModule")
@@ -91,9 +100,13 @@ NetworkDeviceHub::NetworkDeviceHub(const HubID& hubID, const std::string& nameSe
 }
 
 NetworkDeviceHub::NetworkDeviceHub(const HubID& hubID, const STI::Utils::Configuration& config)
+: NetworkDeviceHub(hubID, config, HubLifetime::Persistent)
 {
-	// _autoConnect = true;
-	
+}
+
+NetworkDeviceHub::NetworkDeviceHub(const HubID& hubID, const STI::Utils::Configuration& config, HubLifetime lifetime)
+: lifetime(lifetime)
+{
 	_nameServiceAddress = config.get<std::string>("NetworkHub", "NameService", "localhost:2809" /*default*/ );
 	_usingDefaultHubID = false;
 	useAutoTargetHubIDs = true;		//attempt to auto connect to hubs with HubIDs derived from attached devices targetServerID
@@ -137,7 +150,7 @@ NetworkDeviceHub::NetworkDeviceHub(const HubID& hubID, const STI::Utils::Configu
 	localHub = std::make_shared<LocalDeviceHub>(hubID);
 	
 	if (orbmanager->initialized()) {
-		deviceHubWrapper = std::make_shared<NetworkDeviceHubWrapper>(localHub);
+		deviceHubWrapper = std::make_shared<NetworkDeviceHubWrapper>(localHub, lifetime == HubLifetime::Transient);
 	}
 
 	refreshHubContext();
@@ -146,9 +159,11 @@ NetworkDeviceHub::NetworkDeviceHub(const HubID& hubID, const STI::Utils::Configu
 	int refreshTime = 5;	//seconds
 	auto refreshTask = std::make_shared<STI::Utils::IntervalTask>("refresh", refreshTime,
 		[this]() {
-			// localHub->refresh();
+			if (!active) return;
 			refreshHubConnections();
 			connectToTargetHubs();
+			// A target can become eligible after startup, independently of SelfRebind.
+			registerHubContext(true);
 
 			if (localHub->numberOfNodes() == 0) {
 				//Terminate hub if no nodes are left
@@ -160,18 +175,18 @@ NetworkDeviceHub::NetworkDeviceHub(const HubID& hubID, const STI::Utils::Configu
 	refreshScheduler->start();
 	refreshScheduler->addTask(refreshTask);
 
-	if (selfRebindEnabled) {
+	if (lifetime == HubLifetime::Persistent && selfRebindEnabled) {
 		auto selfRebindTask = std::make_shared<STI::Utils::IntervalTask>("self-rebind", selfRebindIntervalSeconds,
 			[this]() {
-				registerHubContext();
+				if (active) registerHubContext();
 			});
 		refreshScheduler->addTask(selfRebindTask);
 	}
 
-	if (pruneEnabled) {
+	if (lifetime == HubLifetime::Persistent && pruneEnabled) {
 		auto pruneTask = std::make_shared<STI::Utils::IntervalTask>("nameservice-prune", pruneIntervalSeconds,
 			[this]() {
-				pruneHubConnections();
+				if (active) pruneHubConnections();
 			});
 		refreshScheduler->addTask(pruneTask);
 	}
@@ -179,15 +194,9 @@ NetworkDeviceHub::NetworkDeviceHub(const HubID& hubID, const STI::Utils::Configu
 
 NetworkDeviceHub::~NetworkDeviceHub()
 {
-	// if (localHub != 0) {
-	// 	localHub->clear();
-	// }
-	
+	active = false;
+	if (refreshScheduler) refreshScheduler->stop();
 	shutdown();
-
-	if (refreshScheduler != 0) {
-		refreshScheduler->stop();
-	}
 }
 
 std::string NetworkDeviceHub::printNetwork()
@@ -273,17 +282,25 @@ void NetworkDeviceHub::setTargetHubs(const std::vector<HubID>& hubIDs)
 {
 	if (hubIDs.size() == 0) return;		//must specify at least one target hub
 
+	std::lock_guard lock(targetMutex);
 	targetHubs.clear();
 	useAutoTargetHubIDs = false;		//use specified hubs instead
 
 	for (auto& id : hubIDs) {
-		addTargetHub(id);
+		targetHubs.insert(id);
 	}
 }
 
 void NetworkDeviceHub::addTargetHub(const HubID& hubID)
 {
+	std::lock_guard lock(targetMutex);
 	targetHubs.insert(hubID);
+}
+
+std::set<STI::Network::HubID> NetworkDeviceHub::targets()
+{
+	std::lock_guard lock(targetMutex);
+	return targetHubs;
 }
 
 void NetworkDeviceHub::addTargetHub(const std::string& hubID)
@@ -437,8 +454,10 @@ bool NetworkDeviceHub::unregisterHubContext()
 	return false;
 }
 
-bool NetworkDeviceHub::registerHubContext()
+bool NetworkDeviceHub::registerHubContext(bool initialTargetsOnly)
 {
+	if (lifetime == HubLifetime::Transient) return true;
+
 	// Register this TDeviceHub reference in the NameService:
 	// (1)  STI/<Hub ID>/TDeviceHub.Object
 	// (2)  STI/<Target Hub ID>/<Hub ID>/TDeviceHub.Object
@@ -458,17 +477,19 @@ bool NetworkDeviceHub::registerHubContext()
 	}
 
 	// (1) Bind primary reference to this Hub under root context
-	if (persistence.bindToRootContext) {
+	if (!initialTargetsOnly && persistence.bindToRootContext) {
 		success = orbmanager->bindObjectReference(thisHubContext, tDeviceHubLocal.in());
 	}
 	else {
 		success = true;
 	}
 
-	std::set<HubID> rebindContextHubs = targetHubs;
-	std::set<HubID> connectedHubs;
-	localHub->getHubIDs(connectedHubs);
-	rebindContextHubs.insert(connectedHubs.begin(), connectedHubs.end());
+	std::set<HubID> rebindContextHubs = targets();
+	if (!initialTargetsOnly) {
+		std::set<HubID> connectedHubs;
+		localHub->getHubIDs(connectedHubs);
+		rebindContextHubs.insert(connectedHubs.begin(), connectedHubs.end());
+	}
 
 	// (2,3) Bind reference to this Hub under target and connected Hub contexts.
 	for (auto& rebindContextHub : rebindContextHubs) {
@@ -476,17 +497,14 @@ bool NetworkDeviceHub::registerHubContext()
 			continue;
 		}
 
-		std::string rebindContextHubPath = makeHubContextPath(stiContext, rebindContextHub);
-
-		//Add reference to this Hub under the target hub context (for rebind if target hub restarts)
-		if (persistence.bindToTargetContexts) {
-			success &= orbmanager->bindObjectReference(
-				makeHubContext(rebindContextHubPath, localHub->getID()),
+		if (!persistence.bindToTargetContexts) continue;
+		auto& links = deviceHubWrapper->servant();
+		auto peer = links.snapshot(rebindContextHub);
+		success &= links.publish(rebindContextHub, peer, [&] {
+			return orbmanager->bindObjectReference(
+				makeHubContext(makeHubContextPath(stiContext, rebindContextHub), localHub->getID()),
 				tDeviceHubLocal.in());
-		}
-		else {
-			success &= true;
-		}
+		}, initialTargetsOnly);
 	}
 
 	return success;
@@ -502,6 +520,8 @@ void NetworkDeviceHub::shutdown()
 
 void NetworkDeviceHub::disconnect()
 {
+	active = false;
+	if (deviceHubWrapper) deviceHubWrapper->servant().acceptLinks(false);
 	if (localHub != 0) {
 		localHub->clear();
 		localHub->disconnect();
@@ -521,11 +541,11 @@ void NetworkDeviceHub::run(bool block)
 		orbmanager = ORBManager::getInstance();
 	}
 
-	if (orbmanager == 0) return;
+	if (!orbmanager || !deviceHubWrapper) return;
+	deviceHubWrapper->servant().acceptLinks(true);
 
-	if (!registerHubContext()) {
-		return;
-	}
+	// Keep accepting callbacks even if naming is temporarily unavailable.
+	registerHubContext();
 
 	// Start ORB before reconnect recovery so peers can answer calls from this hub
 	// while this hub is also able to answer calls from them.
@@ -533,18 +553,12 @@ void NetworkDeviceHub::run(bool block)
 		orbmanager->run();	//doesn't block
 	}
 
-	// Find registered Hubs that attempted to connect to this Hub. Attempt to connect.
-	std::vector<std::string> hubCandidates;
-	orbmanager->getObjectContexts(hubContextPath, hubObjectName, hubCandidates);
-
-	for (auto& hubContext : hubCandidates) {
-		if (hubContext.compare(thisHubContext) != 0) {		//don't connect to self
-			connectRemoteHub(hubContext);
-		}
-	}
+	refreshHubConnections();
 
 	// Attempt to connect to target Hubs of this Hub
 	connectToTargetHubs();
+	if (!targets().empty()) registerHubContext();
+	active = true;
 
 	if (block && orbmanager->running() && !orbmanager->blocking()) {
 		orbmanager->block();
@@ -567,65 +581,30 @@ bool NetworkDeviceHub::refresh()
 
 void NetworkDeviceHub::refreshHubConnections()
 {
-	// Find registered Hubs that attempted to connect to this Hub. Attempt to reconnect.
-	std::vector<std::string> hubCandidates;
-	std::stringstream errors;
-
-	orbmanager->getObjectContexts(hubContextPath, hubObjectName, hubCandidates);
-
-	std::shared_ptr<RemoteDeviceHub> remoteHub;
-
-	for (auto& hubContext : hubCandidates) {
-		if (hubContext.compare(thisHubContext) == 0) {
-			continue;	//don't connect to self
+	auto& links = deviceHubWrapper->servant();
+	auto configured = targets();
+	std::set<HubID> ids;
+	localHub->getHubIDs(ids);
+	for (const auto& id : ids) {
+		if (configured.count(id)) continue;
+		auto peer = std::dynamic_pointer_cast<RemoteDeviceHub>(links.snapshot(id));
+		if (!peer) continue;
+		if (!peer->isConnectedTo(getID())) {
+			links.install(id, peer, {});
 		}
-
-		auto it = contextToHubID.find(hubContext);
-		
-		if (it != contextToHubID.end()) {
-			//Already have this hubID cached
-			HubID knownHubID = it->second;
-
-			//Check if still connected
-			if (localHub->containsHub(knownHubID)) {
-				// std::cerr << "Debug: Already connected to hub " << knownHubID.getID() << std::endl;
-
-				
-				std::shared_ptr<STI::Network::Hub<STI::Device::DeviceID, STI::Device::Device>> hub;
-				if(localHub->getHub(knownHubID, hub) && hub != nullptr) {
-
-					if (hub->ping()) {
-						// std::cerr << "Debug: Hub " << knownHubID.getID() << " is alive." << std::endl;
-						continue;		//already connected and alive
-					}
-					else {
-						// std::cerr << "Debug: Hub " << knownHubID.getID() << " is not responding. Removing..." << std::endl;
-						localHub->disconnect(knownHubID);
-						contextToHubID.erase(it);
-					}
-
-				}
-				// std::set<STI::Device::DeviceID> nodeIDs;
-				// getDeviceIDs(nodeIDs);
-			}
-			else {
-				contextToHubID.erase(it);	//remove stale entry
-			}
+		else if (peer->policy() == RemoteDeviceHub::Policy::Unknown) {
+			auto retry = std::make_shared<RemoteDeviceHub>(peer->getTRef());
+			if (retry->getID() == id) links.install(id, peer, retry);
 		}
+	}
 
-		if (!getRemoteHub(hubContext, remoteHub, errors)) {
-			// std::cerr << "Debug: Unable to get remote hub for context " << hubContext << std::endl;
-			continue;	//unable to getObjectReference
-		}
-		
-		contextToHubID[hubContext] = remoteHub->getID();
-
-		const bool alreadyConnected = localHub->containsHub(remoteHub->getID());
-		if (LocalDeviceHub::connect(remoteHub, deviceHubWrapper)) {
-			if (!alreadyConnected) {
-				cleanupStaleNodeReferencesAfterTopologyChange();
-			}
-			// std::cerr << "Debug: Reconnected to hub " << remoteHub->getID().getID() << std::endl;		
+	if (lifetime == HubLifetime::Transient) return;
+	std::vector<std::string> incoming;
+	orbmanager->getObjectContexts(hubContextPath, hubObjectName, incoming);
+	for (const auto& path : incoming) {
+		HubID id;
+		if (getPeerHubIDFromOwnContext(path, id) && !configured.count(id)) {
+			connectRemoteHub(path, id);
 		}
 	}
 }
@@ -702,7 +681,6 @@ void NetworkDeviceHub::pruneHubConnections()
 		std::shared_ptr<RemoteDeviceHub> remoteHub;
 		std::stringstream errors;
 		if (getRemoteHub(hubContext, remoteHub, errors) && remoteHub->ping()) {
-			contextToHubID[hubContext] = remoteHub->getID();
 			pruneSuspects.erase(hubContext);
 			continue;
 		}
@@ -737,13 +715,11 @@ void NetworkDeviceHub::pruneHubConnections()
 		errors.str("");
 		errors.clear();
 		if (getRemoteHub(hubContext, remoteHub, errors) && remoteHub->ping()) {
-			contextToHubID[hubContext] = remoteHub->getID();
 			pruneSuspects.erase(hubContext);
 			continue;
 		}
 
 		if (orbmanager->unbindObjectReference(hubContext)) {
-			contextToHubID.erase(hubContext);
 			pruneSuspects.erase(hubContext);
 		}
 	}
@@ -760,23 +736,8 @@ void NetworkDeviceHub::pruneHubConnections()
 
 void NetworkDeviceHub::connectToTargetHubs()
 {
-	//Reconnect to target Hubs if they are live
-	for (auto& targetHubID : targetHubs) {
-
-		if (!localHub->containsHub(targetHubID)) {
-			connectRemoteHub( makeHubContext(stiContext, targetHubID) );
-		}
-		else {
-			// std::cerr << "Debug: Already connected to target hub " << targetHubID.getID() << ". Checking connection..." << std::endl;
-
-			std::shared_ptr<DeviceHub> remoteHub;
-			if(localHub->getHub(targetHubID, remoteHub) && !remoteHub->isConnectedTo(getID())) {
-				// std::cerr << "Debug: Target hub " << targetHubID.getID() << " is not connected back. Reconnecting..." << std::endl;
-				if (LocalDeviceHub::connect(remoteHub, deviceHubWrapper)) {
-					cleanupStaleNodeReferencesAfterTopologyChange();
-				}
-			}
-		}
+	for (const auto& id : targets()) {
+		connectRemoteHub(makeHubContext(stiContext, id), id);
 	}
 }
 
@@ -795,20 +756,41 @@ std::string NetworkDeviceHub::makeHubContext(const std::string& baseContext, con
 }
 
 
-bool NetworkDeviceHub::connectRemoteHub(const std::string& remoteHubContext)
+bool NetworkDeviceHub::connectRemoteHub(const std::string& path, const HubID& id)
 {
-	bool success = false;
-
-	std::shared_ptr<RemoteDeviceHub> remoteHub;
-	if (getRemoteHub(remoteHubContext, remoteHub, std::cerr)) {
-		const bool alreadyConnected = localHub != nullptr && localHub->containsHub(remoteHub->getID());
-		success = LocalDeviceHub::connect(remoteHub, deviceHubWrapper);
-		if (success && !alreadyConnected) {
-			cleanupStaleNodeReferencesAfterTopologyChange();
-		}
+	auto& links = deviceHubWrapper->servant();
+	auto previous = links.snapshot(id);
+	auto old = std::dynamic_pointer_cast<RemoteDeviceHub>(previous);
+	// A local connection already distributes nodes directly. Neither a
+	// configured root nor a stale reverse binding may demote it to a proxy.
+	if (previous && !old) return true;
+	// Check reciprocity independently of naming. A configured root can stay
+	// unavailable after teardown, or be offline while the peer is healthy.
+	if (old && !old->isConnectedTo(getID())) {
+		if (!links.install(id, old, {})) return false;
+		previous.reset();
+		old.reset();
 	}
 
-	return success;
+	std::shared_ptr<RemoteDeviceHub> candidate;
+	std::ostringstream errors;
+	if (!getRemoteHub(path, candidate, errors) || candidate->getID() != id) return false;
+	if (old) {
+		if (old->sameInstance(*candidate)) {
+			// A reciprocal link alone does not imply successful delivery.
+			if (old->exchanged()) return true;
+			return deviceHubWrapper->exchangeNodes(previous, old) &&
+				cleanupStaleNodeReferencesAfterTopologyChange();
+		}
+		// An incoming reverse link may lag behind a replacement. Only
+		// the configured stable root can supersede a live connection.
+		if (path != makeHubContext(stiContext, id)) return true;
+	}
+
+	// A dead previous incarnation cannot acknowledge removeHub.
+	if (!candidate->addHub(getID(), deviceHubWrapper) ||
+		!deviceHubWrapper->exchangeNodes(previous, candidate)) return false;
+	return cleanupStaleNodeReferencesAfterTopologyChange();
 }
 
 bool NetworkDeviceHub::getRemoteHub(const std::string& remoteHubContext, std::shared_ptr<RemoteDeviceHub>& remoteHub, std::ostream& errorBuf)
@@ -821,14 +803,21 @@ bool NetworkDeviceHub::getRemoteHub(const std::string& remoteHubContext, std::sh
 	//Attempt to find and connect to live hub with remoteHubContext in NameService
 	if (orbmanager->getObjectReference(remoteHubContext, obj, errorBuf)) {
 
-		STI::TNetwork::TDeviceHub_var tDeviceHubRemote = STI::TNetwork::TDeviceHub::_narrow(obj);
+		try {
+			if (CORBA::is_nil(obj)) return false;
+			omniORB::setClientCallTimeout(obj, 1500);
+			STI::TNetwork::TDeviceHub_var tDeviceHubRemote = STI::TNetwork::TDeviceHub::_narrow(obj);
 
-		if (!CORBA::is_nil(tDeviceHubRemote)) {
-			auto candidateHub = std::make_shared<RemoteDeviceHub>(tDeviceHubRemote);
-			if (candidateHub->getID().isValid()) {
-				success = true;
-				remoteHub = candidateHub;
+			if (!CORBA::is_nil(tDeviceHubRemote)) {
+				auto candidateHub = std::make_shared<RemoteDeviceHub>(tDeviceHubRemote);
+				if (candidateHub->getID().isValid()) {
+					success = true;
+					remoteHub = candidateHub;
+				}
 			}
+		}
+		catch (const CORBA::Exception&) {
+			return false;
 		}
 	}
 

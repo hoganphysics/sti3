@@ -1,3 +1,7 @@
+#include "Convert_PostProcessing.h"
+#include "Convert_SequenceAnalysis.h"
+#include "Convert_SequenceResult.h"
+
 #include "Convert_DeviceMessage.h"
 #include "Convert_Monitor.h"
 #include "Convert_EventEngine.h"
@@ -20,6 +24,10 @@
 #include <memory>
 #include <optional>
 
+using STI::Device::AnalysisPreviewMessage;
+using STI::TNetwork::TAnalysisPreviewMessage;
+using STI::Device::SequenceAnalysisUpdateMessage;
+using STI::TNetwork::TSequenceAnalysisUpdateMessage;
 using STI::Network::convert;
 using STI::Network::convertChannelUpdateMap;
 using STI::Network::BinaryPayloadPolicy;
@@ -154,6 +162,12 @@ TDeviceMessageType STI::Network::convert<DeviceMessageType, TDeviceMessageType>(
 		case DeviceMessageType::EngineJobUpdate:
 			tType = TDeviceMessageType::MessageEngineJobUpdate;
 			break;
+		case DeviceMessageType::AnalysisPreview:
+			tType = TDeviceMessageType::MessageAnalysisPreview;
+			break;
+		case DeviceMessageType::SequenceAnalysisUpdate:
+			tType = TDeviceMessageType::MessageSequenceAnalysisUpdate;
+			break;
 		case DeviceMessageType::PostProcessingComplete:
 			tType = TDeviceMessageType::MessagePostProcessingComplete;
 			break;
@@ -211,6 +225,12 @@ DeviceMessageType STI::Network::convert<TDeviceMessageType, DeviceMessageType>(c
 		case TDeviceMessageType::MessageEngineJobUpdate:
 			type = DeviceMessageType::EngineJobUpdate;
 			break;
+		case TDeviceMessageType::MessageAnalysisPreview:
+			type = DeviceMessageType::AnalysisPreview;
+			break;
+		case TDeviceMessageType::MessageSequenceAnalysisUpdate:
+			type = DeviceMessageType::SequenceAnalysisUpdate;
+			break;
 		case TDeviceMessageType::MessagePostProcessingComplete:
 			type = DeviceMessageType::PostProcessingComplete;
 			break;
@@ -262,6 +282,84 @@ bool STI::Network::convert<TDeviceMessage, std::shared_ptr<STI::Device::DeviceMe
 	return deviceMessage != 0;
 }
 
+
+template<>
+bool STI::Network::convert(const std::shared_ptr<SequenceAnalysisUpdateMessage>& message,
+                           TSequenceAnalysisUpdateMessage& wire)
+{
+    if (!message) return false;
+    wire.seqid = convert<Engine::SequenceID, TNetwork::TSequenceID>(message->seqid);
+    wire.owner = convert<DeviceID, TDeviceID>(message->owner);
+    wire.requestId = message->requestId.c_str();
+    wire.targetName = message->targetName.c_str();
+    wire.finished = message->finished;
+    wire.hasTotal = message->total.has_value();
+    wire.total = message->total.value_or(0);
+    wire.run = message->run.c_str();
+    wire.collection = message->collection.c_str();
+    wire.analysis = message->analysis.c_str();
+    wire.errorMessage = message->errorMessage.c_str();
+    const auto& data = message->results.getMetaData();
+    wire.results = convert<MixedValue, TMixedValue>(data);
+    encodeSequenceStrings(data, wire.results);
+    return true;
+}
+
+template<>
+bool STI::Network::convert(const TSequenceAnalysisUpdateMessage& wire,
+                           std::shared_ptr<SequenceAnalysisUpdateMessage>& message)
+{
+    message = std::make_shared<SequenceAnalysisUpdateMessage>(
+        convert<TDeviceTrace, DeviceTrace>(wire.base.sourceTrace));
+    message->seqid = convert<TNetwork::TSequenceID, Engine::SequenceID>(wire.seqid);
+    message->owner = convert<TDeviceID, DeviceID>(wire.owner);
+    message->requestId = wire.requestId.in();
+    message->targetName = wire.targetName.in();
+    message->finished = wire.finished;
+    if (wire.hasTotal) message->total = wire.total;
+    message->run = wire.run.in();
+    message->collection = wire.collection.in();
+    message->analysis = wire.analysis.in();
+    message->errorMessage = wire.errorMessage.in();
+    auto data = convert<TMixedValue, MixedValue>(wire.results);
+    decodeSequenceValue(wire.results, data);
+    message->results = MetaData(data);
+    return true;
+}
+
+template<>
+bool STI::Network::convert(const std::shared_ptr<AnalysisPreviewMessage>& message,
+                           TAnalysisPreviewMessage& wire)
+{
+    if (!message) return false;
+    wire.state.base = wire.base;
+    if (!convert(std::shared_ptr<SequenceAnalysisUpdateMessage>(message, &message->state), wire.state))
+        return false;
+    wire.route = toWire(message->route);
+    wire.hasKey = message->key.has_value();
+    wire.key.length(message->key ? message->key->size() : 0);
+    if (wire.key.length()) std::copy(message->key->begin(), message->key->end(), wire.key.get_buffer());
+    wire.hasShot = message->shot.has_value();
+    wire.shot = convert<Engine::ShotID, TNetwork::TShotID>(message->shot.value_or(Engine::ShotID{}));
+    wire.ordinal = message->ordinal;
+    return true;
+}
+
+template<>
+bool STI::Network::convert(const TAnalysisPreviewMessage& wire,
+                           std::shared_ptr<AnalysisPreviewMessage>& message)
+{
+    std::shared_ptr<SequenceAnalysisUpdateMessage> state;
+    if (!convert(wire.state, state)) return false;
+    message = std::make_shared<AnalysisPreviewMessage>(convert<TDeviceTrace, DeviceTrace>(wire.base.sourceTrace));
+    message->state = *state;
+    message->route = fromWire(wire.route);
+    if (wire.hasKey) message->key = wire.key.length()
+        ? std::string(reinterpret_cast<const char*>(wire.key.get_buffer()), wire.key.length()) : "";
+    if (wire.hasShot) message->shot = convert<TNetwork::TShotID, Engine::ShotID>(wire.shot);
+    message->ordinal = wire.ordinal;
+    return true;
+}
 
 //T = Ttype (e.g. TRefreshDeviceMessage), D = derived message type (e.g. RefreshDeviceMessage)
 template<typename D, typename T>
@@ -329,6 +427,12 @@ bool STI::Network::convert<std::shared_ptr<DeviceMessage>, TAnyMessage>(
 	case DeviceMessageType::EngineJobUpdate:
 		success = convertMessage<EngineJobUpdateDeviceMessage, TEngineJobUpdateDeviceMessage>(deviceMessage, tAnyMessage);
 		break;
+	case DeviceMessageType::AnalysisPreview:
+		success = convertMessage<AnalysisPreviewMessage, TAnalysisPreviewMessage>(deviceMessage, tAnyMessage);
+		break;
+	case DeviceMessageType::SequenceAnalysisUpdate:
+		success = convertMessage<SequenceAnalysisUpdateMessage, TSequenceAnalysisUpdateMessage>(deviceMessage, tAnyMessage);
+		break;
 	case DeviceMessageType::PostProcessingComplete:
 		success = convertMessage<PostProcessingCompleteMessage, TPostProcessingCompleteMessage>(deviceMessage, tAnyMessage);
 		break;
@@ -395,6 +499,12 @@ bool STI::Network::convert<TAnyMessage, std::shared_ptr<STI::Device::DeviceMessa
 		break;
 	case TDeviceMessageType::MessageEngineJobUpdate:
 		success = extractMessage<TEngineJobUpdateDeviceMessage, EngineJobUpdateDeviceMessage>(tAnyMessage.mess, deviceMessage);
+		break;
+	case TDeviceMessageType::MessageAnalysisPreview:
+		success = extractMessage<TAnalysisPreviewMessage, AnalysisPreviewMessage>(tAnyMessage.mess, deviceMessage);
+		break;
+	case TDeviceMessageType::MessageSequenceAnalysisUpdate:
+		success = extractMessage<TSequenceAnalysisUpdateMessage, SequenceAnalysisUpdateMessage>(tAnyMessage.mess, deviceMessage);
 		break;
 	case TDeviceMessageType::MessagePostProcessingComplete:
 		success = extractMessage<TPostProcessingCompleteMessage, PostProcessingCompleteMessage>(tAnyMessage.mess, deviceMessage);
@@ -809,6 +919,8 @@ bool STI::Network::convert<TPostProcessingCompleteMessage, std::shared_ptr<PostP
 		convert<TDeviceTrace, DeviceTrace>(tMessage.base.sourceTrace));
 
 	deviceMessage->shotID = convert<TShotID, ShotID>(tMessage.shotID);
+	deviceMessage->identity = fromWire(tMessage.identity);
+	deviceMessage->options = MetaData(convert<TMixedValue, MixedValue>(tMessage.options));
 	deviceMessage->targetName = convert<CORBA::String_member, std::string>(tMessage.targetName);
 	deviceMessage->status = convert<TPostProcessingStatus, PostProcessingStatus>(tMessage.status);
 	deviceMessage->results = MetaData(convert<TMixedValue, MixedValue>(tMessage.results));
@@ -826,6 +938,8 @@ bool STI::Network::convert<std::shared_ptr<PostProcessingCompleteMessage>, TPost
 	}
 
 	tMessage.shotID = convert<ShotID, TShotID>(deviceMessage->shotID);
+	tMessage.identity = toWire(deviceMessage->identity);
+	tMessage.options = convert<MixedValue, TMixedValue>(deviceMessage->options.getMetaData());
 	tMessage.targetName = convert<std::string, CORBA::String_member>(deviceMessage->targetName);
 	tMessage.status = convert<PostProcessingStatus, TPostProcessingStatus>(deviceMessage->status);
 	tMessage.results = convert<MixedValue, TMixedValue>(deviceMessage->results.getMetaData());

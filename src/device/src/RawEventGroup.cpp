@@ -706,7 +706,8 @@ void RawEventGroup::addEvents(const RawEventVector& newEvents)
 }
 
 void RawEventGroup::addPostProcessRequest(const PostProcessTarget& target, const STI::Utils::MetaData& options,
-                                            const StackTrace& stackTrace)
+                                            const StackTrace& stackTrace, const std::string& key,
+                                            std::shared_ptr<const AnalysisValue::Map> typedOptions)
 {
     std::unique_lock groupLock(groupMutex);
 
@@ -716,7 +717,9 @@ void RawEventGroup::addPostProcessRequest(const PostProcessTarget& target, const
         trace = stackTraceData->addStackTrace(stackTrace);
     }
 
-    postProcessReqs.emplace_back(target, options, trace);
+    auto& request = postProcessReqs.emplace_back(target, options, trace);
+    request.identity.key = key;
+    request.typedOptions = std::move(typedOptions);
 }
 
 void RawEventGroup::addPostProcessRequest(const PostProcessRequest& request)
@@ -784,6 +787,7 @@ void RawEventGroup::clear()
     parsedVars.clear();
     parsedTags.clear();
     postProcessReqs.clear();
+    sequenceAnalysis.clear();
 
     for (auto& g : subgroups) {
         if (g != 0) {
