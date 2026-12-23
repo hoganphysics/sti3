@@ -1,0 +1,118 @@
+name: Publish Conda packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Successful Conda package run ID
+        required: true
+        type: string
+      expected_version:
+        description: Expected STI3 version
+        required: true
+        type: string
+      expected_build_number:
+        description: Expected Conda build number
+        required: true
+        type: string
+      dry_run:
+        description: Validate and report only
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: stipy-anaconda-production
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'hoganphysics/sti3' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    outputs:
+      manifest: ${{ steps.inspect.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.source_run_id }}
+          VERSION: ${{ inputs.expected_version }}
+          BUILD_NUMBER: ${{ inputs.expected_build_number }}
+        run: python3 .github/scripts/publish_conda.py validate
+
+  native:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-64
+            runner: ubuntu-24.04
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - target: win-64
+            runner: windows-2022
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: conda-incubator/setup-miniconda@8ee1f361103df19b6f8c8655fd3967a8ecb162d5
+        with:
+          miniforge-version: 26.5.3-0
+          activate-environment: ""
+          conda-remove-defaults: "true"
+      - name: Download verified native package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.validate.outputs.manifest }}
+        run: python .github/scripts/publish_conda.py download ${{ matrix.target }}
+      - name: Install and verify native library
+        env:
+          MANIFEST: ${{ needs.validate.outputs.manifest }}
+        run: python .github/scripts/publish_conda.py install ${{ matrix.target }}
+
+  plan:
+    needs: [validate, native]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check public files and labels
+        env:
+          MANIFEST: ${{ needs.validate.outputs.manifest }}
+        run: python3 .github/scripts/publish_conda.py plan
+
+  publish:
+    needs: [validate, native, plan]
+    if: inputs.dry_run == false && github.ref == 'refs/heads/master' && github.repository == 'hoganphysics/sti3'
+    runs-on: ubuntu-24.04
+    environment: anaconda-production
+    env:
+      MANIFEST: ${{ needs.validate.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download and verify tested bytes again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/publish_conda.py stage
+      - name: Prepare isolated upload client
+        run: |
+          "$CONDA/bin/conda" create -y -p "$RUNNER_TEMP/client" --override-channels -c conda-forge python=3.12 anaconda-client
+          echo "$RUNNER_TEMP/client/bin" >> "$GITHUB_PATH"
+      - name: Upload missing files and verify all remote digests and labels
+        env:
+          BINSTAR_API_TOKEN: ${{ secrets.ANACONDA_API_TOKEN }}
+        run: python .github/scripts/publish_conda.py upload

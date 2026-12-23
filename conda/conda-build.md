@@ -40,7 +40,7 @@ Open the repository's **Actions** page, select **Conda package**, and choose **R
 - `Release` (default) creates the normal `release` packages.
 - `RelWithDebInfo` creates the larger `rdbg` packages containing native debug information.
 
-Each run builds Linux and Windows packages and attaches the resulting `.conda` files to the workflow run for 14 days. The workflow records the source commit in the package, but it does not upload to Anaconda Cloud or create a GitHub release. The packages can therefore be inspected and tested without publishing them. When automated publishing is added, use the Anaconda `main` label for `release` packages and `dev` for `rdbg` packages.
+Each run builds Linux and Windows packages and attaches the resulting `.conda` files to the workflow run for 14 days. The workflow records the source commit in the package, but it does not upload to Anaconda Cloud or create a GitHub release. The packages can therefore be inspected and tested without publishing them. The separate [Publish Conda packages workflow](../docs/publish-conda.md) validates these artifacts and publishes approved Release builds to `main` and RelWithDebInfo builds to `dev`.
 
 ## Build Packages
 
