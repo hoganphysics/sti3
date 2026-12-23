@@ -359,7 +359,7 @@ static void validateFile(const Utils::FileID& file)
 // IDL strings terminate at NUL. These application strings are length-delimited.
 static OctetSeq analysisBytes(const std::string& value)
 {
-    if (value.size() > std::numeric_limits<CORBA::ULong>::max()) throw CORBA::BAD_PARAM();
+    if (value.size() > (std::numeric_limits<CORBA::ULong>::max)()) throw CORBA::BAD_PARAM();
     OctetSeq bytes;
     bytes.length(value.size());
     if (!value.empty()) std::copy(value.begin(), value.end(), bytes.get_buffer());
